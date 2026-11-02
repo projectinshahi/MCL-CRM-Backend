@@ -1,6 +1,8 @@
 import { Router } from "express";
+import { z } from "zod";
 import { Prisma } from "../../generated/prisma/client.ts";
-import { parseDateOnly, todayIST, toMoney } from "../../lib/format.ts";
+import { addDays, parseDateOnly, todayIST, toMoney } from "../../lib/format.ts";
+import { dateOnlyStr } from "../../lib/http.ts";
 import { prisma } from "../../lib/prisma.ts";
 import { requirePermission } from "../../middleware/auth.ts";
 import { customerScope } from "../customers/routes.ts";
@@ -14,10 +16,29 @@ import { leadScope } from "../leads/routes.ts";
 // Every figure obeys the same record scope as the lists ("all_records" or own records).
 const pct = (part: number, whole: number) => (whole ? Math.round((part / whole) * 1000) / 10 : 0);
 
+// The lead figures (counts, stages, sources, values, rate) can cover only the leads created in a period of India days:
+// ?days=7 or ?days=30 is today and the 6 or 29 days before it; ?from=YYYY-MM-DD&to=YYYY-MM-DD includes both days.
+// Neither: all time. Customers and follow-ups are figures for today, whatever the period.
+const periodQuery = z
+  .object({ days: z.enum(["7", "30"], "Use 7 or 30").optional(), from: dateOnlyStr.optional(), to: dateOnlyStr.optional() })
+  .superRefine((q, ctx) => {
+    if (q.days && (q.from || q.to)) ctx.addIssue({ code: "custom", path: ["days"], message: "Use either days or from and to" });
+    else if (q.from && !q.to) ctx.addIssue({ code: "custom", path: ["to"], message: "Pick an end date" });
+    else if (q.to && !q.from) ctx.addIssue({ code: "custom", path: ["from"], message: "Pick a start date" });
+    else if (q.from && q.to && q.from > q.to) ctx.addIssue({ code: "custom", path: ["from"], message: "The start date is after the end date" });
+  });
+// India keeps +05:30 all year (no daylight saving), so a day starts at the same instant every time.
+const dayStart = (day: string) => new Date(`${day}T00:00:00+05:30`);
+
 export const dashboardRouter = Router();
 
 dashboardRouter.get("/dashboard/summary", requirePermission("dashboard"), async (req, res) => {
-  const leads = leadScope(req);
+  const q = periodQuery.parse(req.query);
+  const period = q.days ? { from: addDays(todayIST(), 1 - Number(q.days)), to: todayIST() } : q.from && q.to ? { from: q.from, to: q.to } : null;
+  const leads: Prisma.LeadWhereInput = {
+    ...leadScope(req),
+    ...(period && { createdAt: { gte: dayStart(period.from), lt: dayStart(addDays(period.to, 1)) } }),
+  };
   const followUps = followUpScope(req);
   const today = parseDateOnly(todayIST());
 
@@ -44,6 +65,7 @@ dashboardRouter.get("/dashboard/summary", requirePermission("dashboard"), async 
   const countFor = (statusId?: string) => byStatus.find((g) => g.statusId === statusId)?._count._all ?? 0;
 
   res.json({
+    period, // the days the lead figures cover, null = all time
     kpis: {
       totalLeads,
       newLeads: countFor(statuses[0]?.id),
