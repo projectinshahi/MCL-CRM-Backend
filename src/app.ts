@@ -14,6 +14,8 @@ import { dashboardRouter } from "./modules/dashboard/routes.ts";
 import { followUpsRouter } from "./modules/follow-ups/routes.ts";
 import { leadsRouter } from "./modules/leads/routes.ts";
 import { notificationsRouter } from "./modules/notifications/routes.ts";
+import { operationsRouter } from "./modules/operations/routes.ts";
+import { ratesRouter } from "./modules/rates/routes.ts";
 import { rolesRouter } from "./modules/roles/routes.ts";
 import { settingsRouter } from "./modules/settings/routes.ts";
 import { usersRouter } from "./modules/users/routes.ts";
@@ -51,7 +53,7 @@ export function createApp() {
   // nobody's data, and a role change is never hidden behind a cached copy).
   const noStore: express.RequestHandler = (_req, res, next) => (res.set("Cache-Control", "no-store"), next());
   api.use(noStore, express.json({ limit: "100kb" }), originCheck, loadSession, apiLimiter, userLimiter);
-  api.use(authRouter, usersRouter, rolesRouter, settingsRouter, leadsRouter, followUpsRouter, customersRouter, dashboardRouter, notificationsRouter);
+  api.use(authRouter, usersRouter, rolesRouter, settingsRouter, leadsRouter, followUpsRouter, customersRouter, dashboardRouter, notificationsRouter, operationsRouter, ratesRouter);
   app.use("/api/v1", api);
 
   app.use(notFoundRoute);

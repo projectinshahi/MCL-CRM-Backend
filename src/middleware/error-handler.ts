@@ -1,7 +1,7 @@
 import type { ErrorRequestHandler, RequestHandler } from "express";
 import { ZodError } from "zod";
 import { Prisma } from "../generated/prisma/client.ts";
-import { AppError, isMissingReference, isUniqueViolation } from "../lib/errors.ts";
+import { AppError, isMissingReference, isSchemaBehind, isUniqueViolation } from "../lib/errors.ts";
 
 export function toAppError(err: unknown): AppError {
   if (err instanceof AppError) return err;
@@ -14,6 +14,9 @@ export function toAppError(err: unknown): AppError {
     if (err.code === "P2003") return new AppError(409, "IN_USE", "This record is still referenced by other records.");
     if (isMissingReference(err)) return new AppError(409, "REFERENCE_GONE", "Something this refers to was changed or removed meanwhile. Reload and try again.");
     if (err.code === "P2025") return new AppError(404, "NOT_FOUND", "Record not found.");
+    // A new part of the CRM whose database migration hasn't been applied yet (logged with the missing table)
+    if (isSchemaBehind(err))
+      return new AppError(503, "DATABASE_NOT_UPDATED", "This part of the CRM isn't set up in the database yet. Ask your administrator to apply the latest database update.");
     if (err.code === "P2034") return new AppError(409, "RETRY", "The data changed while saving. Please try again.");
     if (err.code === "P2028") return new AppError(503, "DB_TIMEOUT", "The database took too long to respond. Nothing was saved. Please try again.");
     // Database unreachable, connection dropped (e.g. Neon suspending), or no free pooled connection: retryable,

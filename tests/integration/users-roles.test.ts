@@ -161,10 +161,10 @@ describe.skipIf(!hasDb)("users", () => {
 describe.skipIf(!hasDb)("roles and permissions", () => {
   beforeEach(resetDb);
 
-  it("lists the 10-code permission catalogue in sidebar order, All Records last", async () => {
+  it("lists the 11-code permission catalogue in sidebar order, All Records last", async () => {
     const { agent } = await signedIn(["users"]);
     const list = (await agent.get(`${API}/permissions`)).body as { code: string; label: string }[];
-    expect(list.map((p) => p.code)).toEqual(["dashboard", "leads", "customers", "follow_ups", "users", "notifications", "calculator", "modules", "settings", "all_records"]);
+    expect(list.map((p) => p.code)).toEqual(["dashboard", "leads", "customers", "follow_ups", "users", "notifications", "calculator", "operations", "modules", "settings", "all_records"]);
     expect(list.find((p) => p.code === "modules")?.label).toBe("Modules");
     // A role can be given Modules like any other page.
     const role = await agent.post(`${API}/roles`).send({ name: "Modules only", permissions: ["modules"] });

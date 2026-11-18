@@ -33,6 +33,13 @@ describe("error mapping", () => {
     expect(e.code).toBe("VALIDATION_FAILED");
     expect(e.fields).toHaveProperty("email");
   });
+  it("says so when the database is missing a migration, instead of a generic 500", () => {
+    const missingTable = new Prisma.PrismaClientKnownRequestError("The table `public.couriers` does not exist in the current database.", { code: "P2021", clientVersion: "7" });
+    expect(toAppError(missingTable)).toMatchObject({ status: 503, code: "DATABASE_NOT_UPDATED" });
+    const rawMissing = new Prisma.PrismaClientKnownRequestError("Raw query failed", { code: "P2010", clientVersion: "7", meta: { driverAdapterError: { cause: { kind: "TableDoesNotExist" } } } });
+    expect(toAppError(rawMissing).code).toBe("DATABASE_NOT_UPDATED");
+    expect(toAppError(new Prisma.PrismaClientKnownRequestError("other", { code: "P2010", clientVersion: "7", meta: {} })).status).toBe(500);
+  });
   it("maps malformed JSON to 400 and unknown errors to a generic 500", () => {
     expect(toAppError({ type: "entity.parse.failed" }).status).toBe(400);
     const e = toAppError(new Error("SELECT * FROM secrets"));

@@ -91,6 +91,16 @@ model User {
   customerActivity  CustomerActivity[]
   notifications     Notification[]
   auditLogs         AuditLog[]
+  shipmentsCreated  Shipment[]           @relation("ShipmentCreator")
+  shipmentsUpdated  Shipment[]           @relation("ShipmentUpdater")
+  shipmentsSold     Shipment[]           @relation("ShipmentSalesExecutive")
+  shipmentsOperated Shipment[]           @relation("ShipmentOperator")
+  shipmentImports   ShipmentImport[]
+  importMappings    ImportMapping[]
+  rateCardsCreated  RateCard[]           @relation("RateCardCreator")
+  rateCardsUpdated  RateCard[]           @relation("RateCardUpdater")
+  rateImports       RateImport[]
+  weightRules       WeightRule[]
 
   @@index([roleId])
   @@index([status])
@@ -359,6 +369,7 @@ model Customer {
   leads       Lead[]               @relation("LeadConversions") // every lead converted into this customer
   attachments CustomerAttachment[]
   activities  CustomerActivity[]
+  shipments   Shipment[]
 
   @@index([status])
   @@index([assignedUserId])
@@ -444,4 +455,307 @@ model AuditLog {
   @@index([entityType, entityId])
   @@index([createdAt])
   @@map("audit_logs")
+}
+
+// ---------- Operations: shipments and their Excel imports ----------
+// One row per shipment, with the client's own columns (their workbook headers are in the comments, in their order).
+// Values are kept as the client writes them; the links (customer, sales executive, operator) are set only when the
+// name matches exactly one CRM record. Nothing here is unique in the database: which column identifies a shipment
+// is chosen at each import (AWB Number, AWB No. or Forwarding No.), and imports check it under a lock.
+model Shipment {
+  id                  String    @id @default(uuid()) @db.Uuid
+  awbNumber           String?   @map("awb_number") // AWB Number
+  status              String? // Status
+  bookingDate         DateTime? @map("booking_date") @db.Date // Booking Date
+  awbNo               String?   @map("awb_no") // AWB No.
+  forwardingNo        String?   @map("forwarding_no") // Forwarding No.
+  clientName          String?   @map("client_name") // Client Name (for courier)
+  customerName        String?   @map("customer_name") // Customer Name
+  customerId          String?   @map("customer_id") @db.Uuid
+  weightKg            Decimal?  @map("weight_kg") @db.Decimal(10, 3) // Weight/KG
+  salesExecutive      String?   @map("sales_executive") // Sales Executive
+  salesExecutiveId    String?   @map("sales_executive_id") @db.Uuid
+  origin              String? // Origin
+  destination         String? // Destination
+  serviceType         String?   @map("service_type") // Service Type
+  pickupStatus        String?   @map("pickup_status") // Pickup Status
+  documentationStatus String?   @map("documentation_status") // Documentation Status
+  shipmentStatus      String?   @map("shipment_status") // Shipment Status
+  invoice             String? // Invoice
+  payment             String? // Payment
+  assignedOperator    String?   @map("assigned_operator") // Assigned Operator
+  assignedOperatorId  String?   @map("assigned_operator_id") @db.Uuid
+  contactNumber       String?   @map("contact_number") // Contact Number, as written
+  imdInvoice          String?   @map("imd_invoice") // IMD Invoice
+  extra               Json      @default("{}") // the client's further columns: header → value
+  source              Json? // the row as last imported (header → cell), kept when the shipment is edited here
+  importId            String?   @map("import_id") @db.Uuid // the import that last wrote it
+  version             Int       @default(1)
+  createdById         String    @map("created_by") @db.Uuid
+  updatedById         String?   @map("updated_by") @db.Uuid
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  customer         Customer?       @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  salesExecutiveBy User?           @relation("ShipmentSalesExecutive", fields: [salesExecutiveId], references: [id], onDelete: Restrict)
+  operator         User?           @relation("ShipmentOperator", fields: [assignedOperatorId], references: [id], onDelete: Restrict)
+  createdBy        User            @relation("ShipmentCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  updatedBy        User?           @relation("ShipmentUpdater", fields: [updatedById], references: [id], onDelete: Restrict)
+  lastImport       ShipmentImport? @relation(fields: [importId], references: [id], onDelete: Restrict)
+
+  @@index([awbNumber])
+  @@index([awbNo])
+  @@index([forwardingNo])
+  @@index([bookingDate(sort: Desc)])
+  @@index([customerId])
+  @@index([salesExecutiveId])
+  @@index([assignedOperatorId])
+  @@map("shipments")
+}
+
+enum ShipmentImportStatus {
+  uploaded // read and staged; not checked yet
+  validated // checked against a mapping and mode
+  imported // written to shipments
+  cancelled // dropped before importing; its staged rows are removed
+}
+
+enum ImportMode {
+  add // new shipments only; ones already in the CRM are skipped
+  update // new ones created, existing ones updated where the file differs
+}
+
+// One uploaded workbook: what it was, how it was read and mapped, and what importing it did.
+model ShipmentImport {
+  id          String               @id @default(uuid()) @db.Uuid
+  fileName    String               @map("file_name")
+  fileSize    Int                  @map("file_size")
+  fileHash    String               @map("file_hash") // SHA-256 of the bytes: the same file uploaded again is recognised
+  sheetName   String               @map("sheet_name")
+  sheets      Json // every sheet of the workbook: [{ name, rows }]
+  headerRow   Int                  @map("header_row") // Excel row number of the headers
+  headers     Json // the header row as read: [header text, …] in column order
+  rowCount    Int                  @map("row_count")
+  mapping     Json? // per column: a shipment field, "extra" (kept under its header) or "skip"
+  matchKey    String?              @map("match_key")
+  mode        ImportMode?
+  status      ShipmentImportStatus @default(uploaded)
+  totals      Json                 @default("{}")
+  createdById String               @map("created_by") @db.Uuid
+  createdAt   DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  validatedAt DateTime?            @map("validated_at") @db.Timestamptz(3)
+  importedAt  DateTime?            @map("imported_at") @db.Timestamptz(3)
+
+  createdBy User                @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  rows      ShipmentImportRow[]
+  shipments Shipment[]
+
+  @@index([createdAt(sort: Desc)])
+  @@index([fileHash])
+  @@map("shipment_imports")
+}
+
+// The workbook's rows, staged between upload and import, then kept with what happened to each (the error report).
+model ShipmentImportRow {
+  importId   String  @map("import_id") @db.Uuid
+  rowNumber  Int     @map("row_number") // Excel row number
+  cells      Json // the cells in header order, as read (text, number, true/false, { d: date }, { e: error })
+  planned    Json? // the check result: category, planned action, the shipment values and (for updates) the changes
+  problems   Json? // [{ field, level: "error" | "duplicate" | "attention", message }]
+  outcome    String? // created | updated | unchanged | duplicate | invalid | skipped (after importing)
+  shipmentId String? @map("shipment_id") @db.Uuid
+
+  import ShipmentImport @relation(fields: [importId], references: [id], onDelete: Cascade)
+
+  @@id([importId, rowNumber])
+  @@map("shipment_import_rows")
+}
+
+// A column mapping approved at import, reused when a workbook with the same headers comes again.
+model ImportMapping {
+  id          String   @id @default(uuid()) @db.Uuid
+  kind        String // "shipments" (rate cards later)
+  signature   String // the headers, normalised and joined: the workbook format
+  mapping     Json // normalised header → field | "extra" | "skip"
+  matchKey    String?  @map("match_key")
+  updatedById String   @map("updated_by") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  updatedBy User @relation(fields: [updatedById], references: [id], onDelete: Restrict)
+
+  @@unique([kind, signature])
+  @@map("import_mappings")
+}
+
+// ---------- Courier rate management (Settings → Courier Rate Management) ----------
+// Couriers, their accounts, how each works out the weight it charges for, and their rate cards, all entered or
+// uploaded by administrators: no courier, price, weight slab or charge is built in. The DTDC Calculator reads these.
+
+model Courier {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @unique // as administrators write it: "DTDC", "FedEx", "DHL", …
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  accounts    CourierAccount[]
+  weightRules WeightRule[]
+  rateCards   RateCard[]
+
+  @@map("couriers")
+}
+
+// A customer account with a courier (its own negotiated rates). Rate cards without one are the courier's general rates.
+model CourierAccount {
+  id        String   @id @default(uuid()) @db.Uuid
+  courierId String   @map("courier_id") @db.Uuid
+  name      String // the account as the courier knows it: a number or a name
+  note      String?
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  courier   Courier    @relation(fields: [courierId], references: [id], onDelete: Restrict)
+  rateCards RateCard[]
+
+  @@unique([courierId, name])
+  @@map("courier_accounts")
+}
+
+// How a courier works out the weight it charges for: for all its services, or for one service.
+model WeightRule {
+  id              String   @id @default(uuid()) @db.Uuid
+  courierId       String   @map("courier_id") @db.Uuid
+  service         String   @default("") // "" = every service of the courier
+  useVolumetric   Boolean  @default(true) @map("use_volumetric") // chargeable weight = the greater of actual and dimensional
+  divisor         Int? // dimensional weight (kg) = length × width × height (cm) ÷ divisor
+  minChargeableKg Decimal? @map("min_chargeable_kg") @db.Decimal(10, 3)
+  steps           Json     @default("[]") // rounding by weight band: [{ upToKg: number | null, stepKg: number }], rounded up
+  updatedById     String   @map("updated_by") @db.Uuid
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  courier   Courier @relation(fields: [courierId], references: [id], onDelete: Restrict)
+  updatedBy User    @relation(fields: [updatedById], references: [id], onDelete: Restrict)
+
+  @@unique([courierId, service])
+  @@map("weight_rules")
+}
+
+enum RateScope {
+  domestic // within India
+  international
+}
+
+enum RateContents {
+  any
+  document // DOX
+  non_document // NDOX
+}
+
+enum RateKind {
+  flat // the price for a weight up to toKg
+  per_kg // the price per kg, for a weight from fromKg (up to toKg, or above)
+  additional // the price per further unitKg above fromKg, added to the flat price at fromKg
+}
+
+// One rate table of a courier (and account), as uploaded: valid from effectiveFrom to effectiveTo (inclusive).
+model RateCard {
+  id            String       @id @default(uuid()) @db.Uuid
+  courierId     String       @map("courier_id") @db.Uuid
+  accountId     String?      @map("account_id") @db.Uuid // null: the courier's general rates
+  name          String
+  scope         RateScope
+  service       String       @default("")
+  contents      RateContents @default(any)
+  origin        String       @default("") // where the shipments leave from, as on the card ("" = not stated)
+  currency      String       @default("INR")
+  effectiveFrom DateTime     @map("effective_from") @db.Date
+  effectiveTo   DateTime?    @map("effective_to") @db.Date
+  active        Boolean      @default(true)
+  fuelPercent   Decimal?     @map("fuel_percent") @db.Decimal(7, 3) // fuel surcharge, on the freight
+  gstPercent    Decimal?     @map("gst_percent") @db.Decimal(7, 3)
+  gstIncluded   Boolean      @default(false) @map("gst_included") // the card's prices include GST
+  charges       Json         @default("[]") // other charges: [{ label, type: "fixed" | "percent", value }]
+  importId      String?      @map("import_id") @db.Uuid
+  layout        Json? // how the table was read from the workbook: sheet, rows, columns, units, weight readings
+  createdById   String       @map("created_by") @db.Uuid
+  updatedById   String?      @map("updated_by") @db.Uuid
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  courier   Courier         @relation(fields: [courierId], references: [id], onDelete: Restrict)
+  account   CourierAccount? @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  import    RateImport?     @relation(fields: [importId], references: [id], onDelete: Restrict)
+  createdBy User            @relation("RateCardCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  updatedBy User?           @relation("RateCardUpdater", fields: [updatedById], references: [id], onDelete: Restrict)
+  entries   RateEntry[]
+  zones     RateZone[]
+
+  @@index([courierId, accountId])
+  @@map("rate_cards")
+}
+
+// One price of a rate card: for a zone (or destination) and a weight slab, exactly as in the file.
+model RateEntry {
+  id         String   @id @default(uuid()) @db.Uuid
+  rateCardId String   @map("rate_card_id") @db.Uuid
+  zone       String // the column or row heading as written: "Zone A", "GERMANY", "AUSTRIA, BELGIUM"
+  zoneKey    String   @map("zone_key") // normalised for matching
+  kind       RateKind
+  fromKg     Decimal  @map("from_kg") @db.Decimal(16, 8)
+  toKg       Decimal? @map("to_kg") @db.Decimal(16, 8)
+  unitKg     Decimal? @map("unit_kg") @db.Decimal(16, 8)
+  price      Decimal  @db.Decimal(24, 10) // as in the file, to Excel's 15 significant digits: never rounded
+  label      String // the weight as written: "0.5", "20-44", "6 KG ABOVE PER KG"
+  cell       String // where it came from, e.g. RATE SHEET!C19
+
+  rateCard RateCard @relation(fields: [rateCardId], references: [id], onDelete: Cascade)
+
+  @@index([rateCardId, zoneKey])
+  @@map("rate_entries")
+}
+
+// A rate card's destination list: which zone each destination (country, postcode, city…) belongs to.
+model RateZone {
+  id          String @id @default(uuid()) @db.Uuid
+  rateCardId  String @map("rate_card_id") @db.Uuid
+  destination String // as written
+  key         String // normalised for matching
+  zone        String // as written
+  zoneKey     String @map("zone_key")
+  cell        String
+
+  rateCard RateCard @relation(fields: [rateCardId], references: [id], onDelete: Cascade)
+
+  @@index([rateCardId, key])
+  @@map("rate_zones")
+}
+
+// An uploaded rate workbook, kept as read (every sheet's cells): the source of its rate cards, for auditing.
+model RateImport {
+  id          String   @id @default(uuid()) @db.Uuid
+  fileName    String   @map("file_name")
+  fileSize    Int      @map("file_size")
+  fileHash    String   @map("file_hash")
+  createdById String   @map("created_by") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  createdBy User              @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  sheets    RateImportSheet[]
+  cards     RateCard[]
+
+  @@index([createdAt(sort: Desc)])
+  @@map("rate_imports")
+}
+
+model RateImportSheet {
+  importId String @map("import_id") @db.Uuid
+  index    Int // position in the workbook, from 0
+  name     String
+  rows     Json // the cells as read, by Excel row: [[cell, …], …] (text, number, true/false, { d }, { e }, null)
+
+  import RateImport @relation(fields: [importId], references: [id], onDelete: Cascade)
+
+  @@id([importId, index])
+  @@map("rate_import_sheets")
 }

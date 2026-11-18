@@ -21,5 +21,11 @@ const rawKind = (e: unknown) => ((e as DbError)?.code === "P2010" ? (e as DbErro
 /** A unique constraint refused the write: P2002 from Prisma's own queries, or inside P2010 from a raw statement. */
 export const isUniqueViolation = (e: unknown) => (e as DbError)?.code === "P2002" || rawKind(e) === "UniqueConstraintViolation";
 
+/**
+ * The database lacks a table or column this code uses: a migration in prisma/migrations hasn't been applied to it
+ * (P2021 / P2022 from Prisma's own queries, inside P2010 from a raw statement).
+ */
+export const isSchemaBehind = (e: unknown) => ["P2021", "P2022"].includes((e as DbError)?.code ?? "") || ["TableDoesNotExist", "ColumnNotFound"].includes(rawKind(e) ?? "");
+
 /** A raw write named a row that no longer exists (removed between the route's checks and the write). */
 export const isMissingReference = (e: unknown) => rawKind(e) === "ForeignKeyConstraintViolation";
