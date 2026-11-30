@@ -7,13 +7,13 @@ import { parseDateOnly, todayIST } from "../../lib/format.ts";
 import { idParam, listOf, pageQuery, paged, searchQ, text } from "../../lib/http.ts";
 import { prisma } from "../../lib/prisma.ts";
 import { me, requirePermission } from "../../middleware/auth.ts";
-import { breakdown, chargeableWeight, freightFor, type Charge, type PriceEntry, type Rule } from "./calc.ts";
+import { chargeableWeight, freightFor, priceFor, type PriceEntry, type Rule } from "./calc.ts";
 import { rateImportsRouter } from "./imports.ts";
 import { destKey, zoneKey } from "./parse.ts";
-import { cardDetails, cardView, checkAccount, toCard } from "./shared.ts";
+import { cardDetails, cardView, checkAccount, percent, RATE_TYPE_NAMES, RATE_TYPES, rupees, toCard } from "./shared.ts";
 
-// Settings → Courier Rate Management (couriers, accounts, weight rules, rate cards: the "settings" permission) and
-// the DTDC Calculator's prices from them ("calculator").
+// Settings → Courier Rate Management (couriers with their ESS, FSC and GST per rate type, accounts, weight rules, rate
+// cards: the "settings" permission) and the Rate Calculator's prices from them ("calculator").
 
 export const ratesRouter = Router();
 const admin = requirePermission("settings");
@@ -33,36 +33,58 @@ const ruleView = (r: { id: string; service: string; useVolumetric: boolean; divi
 
 // ---------- couriers and accounts ----------
 
+type PricingRow = { rateType: (typeof RATE_TYPES)[number]; ess: Prisma.Decimal; fscPercent: Prisma.Decimal; gstPercent: Prisma.Decimal };
+const pricingView = (rows: PricingRow[]) =>
+  [...rows].sort((a, b) => RATE_TYPES.indexOf(a.rateType) - RATE_TYPES.indexOf(b.rateType)).map((p) => ({ rateType: p.rateType, ess: p.ess.toString(), fscPercent: p.fscPercent.toString(), gstPercent: p.gstPercent.toString() }));
+
 ratesRouter.get("/couriers", admin, async (_req, res) => {
   const couriers = await prisma.courier.findMany({
     orderBy: { name: "asc" },
-    include: { accounts: { orderBy: { name: "asc" }, include: { _count: { select: { rateCards: true } } } }, weightRules: { orderBy: { service: "asc" } }, _count: { select: { rateCards: true } } },
+    include: { accounts: { orderBy: { name: "asc" }, include: { _count: { select: { rateCards: true } } } }, weightRules: { orderBy: { service: "asc" } }, pricing: true, _count: { select: { rateCards: true } } },
   });
-  res.json(couriers.map((c) => ({ id: c.id, name: c.name, active: c.active, rateCards: c._count.rateCards, accounts: c.accounts.map((a) => ({ id: a.id, name: a.name, note: a.note, active: a.active, rateCards: a._count.rateCards })), weightRules: c.weightRules.map(ruleView) })));
+  res.json(couriers.map((c) => ({ id: c.id, name: c.name, active: c.active, rateCards: c._count.rateCards, accounts: c.accounts.map((a) => ({ id: a.id, name: a.name, note: a.note, active: a.active, rateCards: a._count.rateCards })), weightRules: c.weightRules.map(ruleView), pricing: pricingView(c.pricing) })));
 });
 
-const courierBody = z.object({ name: text(80) }).strict();
+/** The courier's ESS (₹), FSC (%) and GST (%) for each rate type it is priced for: the whole set, replacing the last. */
+const pricingBody = z
+  .array(z.object({ rateType: z.enum(RATE_TYPES), ess: rupees, fscPercent: percent, gstPercent: percent }).strict())
+  .max(RATE_TYPES.length)
+  .refine((list) => new Set(list.map((p) => p.rateType)).size === list.length, "Each rate type once.");
+const courierBody = z.object({ name: text(80), pricing: pricingBody.default([]) }).strict();
 const taken = (what: string) => new AppError(409, "DUPLICATE", `${what} already exists.`, { name: `${what} already exists.` });
 
 ratesRouter.post("/couriers", admin, async (req, res) => {
-  const { name } = courierBody.parse(req.body);
+  const { name, pricing } = courierBody.parse(req.body);
   if (await prisma.courier.findFirst({ where: { name: { equals: name, mode: "insensitive" } } })) throw taken(`A courier named “${name}”`);
-  const c = await prisma.courier.create({ data: { name } }).catch((e) => {
-    throw isUniqueViolation(e) ? taken(`A courier named “${name}”`) : e;
-  });
-  await audit(prisma, { actorId: me(req).id, action: "courier_created", entityType: "courier", entityId: c.id, after: { name }, ip: req.ip });
-  res.status(201).json({ id: c.id, name: c.name, active: c.active, rateCards: 0, accounts: [], weightRules: [] });
+  const c = await prisma
+    .$transaction(async (tx) => {
+      const c = await tx.courier.create({ data: { name, pricing: { create: pricing } } });
+      await audit(tx, { actorId: me(req).id, action: "courier_created", entityType: "courier", entityId: c.id, after: { name, pricing }, ip: req.ip });
+      return c;
+    })
+    .catch((e) => {
+      throw isUniqueViolation(e) ? taken(`A courier named “${name}”`) : e;
+    });
+  res.status(201).json({ id: c.id, name: c.name, active: c.active, rateCards: 0, accounts: [], weightRules: [], pricing });
 });
 
 ratesRouter.patch("/couriers/:id", admin, async (req, res) => {
   const id = idParam(req);
-  const body = z.object({ name: text(80).optional(), active: z.boolean().optional() }).strict().parse(req.body);
-  const before = await prisma.courier.findUnique({ where: { id } });
+  const body = z.object({ name: text(80).optional(), active: z.boolean().optional(), pricing: pricingBody.optional() }).strict().parse(req.body);
+  const before = await prisma.courier.findUnique({ where: { id }, include: { pricing: true } });
   if (!before) throw notFound("Courier");
   if (body.name && (await prisma.courier.findFirst({ where: { name: { equals: body.name, mode: "insensitive" }, id: { not: id } } }))) throw taken(`A courier named “${body.name}”`);
-  const c = await prisma.courier.update({ where: { id }, data: body });
-  await audit(prisma, { actorId: me(req).id, action: "courier_updated", entityType: "courier", entityId: id, before: { name: before.name, active: before.active }, after: body, ip: req.ip });
-  res.json({ id: c.id, name: c.name, active: c.active });
+  const { pricing, ...fields } = body;
+  const c = await prisma.$transaction(async (tx) => {
+    if (pricing) {
+      await tx.courierPricing.deleteMany({ where: { courierId: id } });
+      await tx.courierPricing.createMany({ data: pricing.map((p) => ({ courierId: id, ...p })) });
+    }
+    const c = await tx.courier.update({ where: { id }, data: fields, include: { pricing: true } });
+    await audit(tx, { actorId: me(req).id, action: "courier_updated", entityType: "courier", entityId: id, before: { name: before.name, active: before.active, pricing: pricingView(before.pricing) }, after: body, ip: req.ip });
+    return c;
+  });
+  res.json({ id: c.id, name: c.name, active: c.active, pricing: pricingView(c.pricing) });
 });
 
 /** Deletes a courier with everything of its own: its rate cards (and their prices), accounts and weight rules. */
@@ -188,7 +210,7 @@ ratesRouter.get("/rate-cards/:id/destinations", admin, async (req, res) => {
   res.json(listOf(items, q, total));
 });
 
-/** Edits a card's details and charges. Its prices come from its workbook: a new rate list is uploaded as a new card. */
+/** Edits a card's details (rate type, courier, account, dates). Its prices come from its workbook: a new rate list is uploaded as a new card. */
 ratesRouter.patch("/rate-cards/:id", admin, async (req, res) => {
   const id = idParam(req);
   const before = await prisma.rateCard.findUnique({ where: { id } });
@@ -226,18 +248,19 @@ const liveCards = (where: Prisma.RateCardWhereInput = {}): Prisma.RateCardWhereI
 });
 
 /**
- * What can be chosen: the couriers with rates in force today, each with all its active accounts (an account without
- * rates of its own gets the clear "no rate" answer, never another account's rates), and the origins on their cards.
+ * What can be chosen: the couriers with rates in force today (and the rate types they have them for), each with all its
+ * active accounts (an account without rates of its own gets the clear "no rate" answer, never another account's rates),
+ * and the origins on their cards.
  */
 ratesRouter.get("/calculator/options", calculator, async (_req, res) => {
-  const cards = await prisma.rateCard.findMany({ where: liveCards(), select: { scope: true, origin: true, courierId: true, accountId: true } });
+  const cards = await prisma.rateCard.findMany({ where: liveCards(), select: { scope: true, origin: true, courierId: true, accountId: true, rateType: true } });
   const couriers = await prisma.courier.findMany({
     where: { id: { in: [...new Set(cards.map((c) => c.courierId))] } },
     orderBy: { name: "asc" },
     select: { id: true, name: true, accounts: { where: { active: true }, orderBy: { name: "asc" }, select: { id: true, name: true } } },
   });
   res.json({
-    couriers: couriers.map((c) => ({ ...c, general: cards.some((x) => x.courierId === c.id && !x.accountId) })),
+    couriers: couriers.map((c) => ({ ...c, general: cards.some((x) => x.courierId === c.id && !x.accountId), rateTypes: RATE_TYPES.filter((t) => cards.some((x) => x.courierId === c.id && x.rateType === t)) })),
     origins: [...new Set(cards.map((c) => c.origin).filter(Boolean))].sort(),
     scopes: [...new Set(cards.map((c) => c.scope))],
   });
@@ -253,17 +276,18 @@ const destinationQuery = z.object({
   courierId: z.uuid().optional(),
   accountId: z.uuid().optional(),
   contents: z.enum(["document", "non_document"]).optional(),
+  rateType: z.enum(RATE_TYPES).optional(),
 });
 
 /**
- * The calculator's destination dropdown: every destination the cards in force for this courier, account and contents
+ * The calculator's destination dropdown: every destination the cards in force for this rate type, courier, account and contents
  * can price — their destination lists, and the destinations their tables are headed with (cards without a list) —
  * alphabetically, narrowed by what is typed. `more`: there are others, found by typing.
  */
 ratesRouter.get("/calculator/destinations", calculator, async (req, res) => {
   const f = destinationQuery.parse(req.query);
   const cards = await prisma.rateCard.findMany({
-    where: liveCards({ ...(f.courierId && { courierId: f.courierId }), accountId: f.accountId ?? null, ...(f.contents && { contents: { in: ["any", f.contents] } }) }),
+    where: liveCards({ ...(f.courierId && { courierId: f.courierId }), accountId: f.accountId ?? null, ...(f.contents && { contents: { in: ["any", f.contents] } }), ...(f.rateType && { rateType: f.rateType }) }),
     select: { id: true, _count: { select: { zones: true } } },
   });
   const withList = cards.filter((c) => c._count.zones).map((c) => c.id);
@@ -289,6 +313,7 @@ const weightText = z.union([z.string(), z.number()]).transform((v) => String(v).
 const cm = z.union([z.string(), z.number()]).transform((v) => String(v).trim()).pipe(z.string().regex(/^\d{1,4}(\.\d{1,2})?$/, "Enter centimetres"));
 const quoteBody = z
   .object({
+    rateType: z.enum(RATE_TYPES),
     courierId: z.uuid().nullable().default(null), // null: every courier
     accountId: z.uuid().nullable().default(null), // null: the couriers' general rates, never an account's
     origin: z.string().trim().max(120).default(""),
@@ -301,19 +326,18 @@ const quoteBody = z
 
 const NO_RATE = "No rate configured for this account, destination and weight.";
 
-/** Destinations a table heading names: "AUSTRIA, BELGIUM, LEXEMBOURG" names three. */
-
 /**
- * Prices a shipment from every card in force that fits it (courier, account, origin, contents), each with its full
- * breakdown. A card applies to a destination on its destination list, or named by its table. Of a courier's cards for
- * the same account, service and contents, the one effective most recently is used. An account's rates are only used
- * when that account is chosen, and never stand in for another's.
+ * Prices a shipment from every card in force that fits it (rate type, courier, account, origin, contents): the card's
+ * base price plus the courier's ESS and FSC for the rate type is the price, then GST. Only the price, GST and total are
+ * sent, never base, ESS or FSC. A card applies to a destination on its destination list, or named by its table. Of a
+ * courier's cards for the same account, service and contents, the one effective most recently is used. An account's
+ * rates are only used when that account is chosen, and never stand in for another's.
  */
 ratesRouter.post("/calculator/quote", calculator, async (req, res) => {
   const b = quoteBody.parse(req.body);
   const cards = (
     await prisma.rateCard.findMany({
-      where: liveCards({ ...(b.courierId && { courierId: b.courierId }), accountId: b.accountId, contents: { in: ["any", b.contents] } }),
+      where: liveCards({ rateType: b.rateType, ...(b.courierId && { courierId: b.courierId }), accountId: b.accountId, contents: { in: ["any", b.contents] } }),
       include: { courier: { select: { id: true, name: true } }, account: { select: { id: true, name: true } }, import: { select: { fileName: true } } },
       orderBy: [{ effectiveFrom: "desc" }, { createdAt: "desc" }],
     })
@@ -327,14 +351,25 @@ ratesRouter.post("/calculator/quote", calculator, async (req, res) => {
   const chosen = [...latest.values()];
   const dest = destKey(b.destination);
   const ids = chosen.map((c) => c.id);
-  const [listed, entries, rules] = await Promise.all([
+  const courierIds = chosen.map((c) => c.courierId);
+  const [listed, entries, rules, pricing] = await Promise.all([
     prisma.rateZone.findMany({ where: { rateCardId: { in: ids }, key: dest } }),
     prisma.rateEntry.findMany({ where: { rateCardId: { in: ids } } }),
-    prisma.weightRule.findMany({ where: { courierId: { in: chosen.map((c) => c.courierId) } } }),
+    prisma.weightRule.findMany({ where: { courierId: { in: courierIds } } }),
+    prisma.courierPricing.findMany({ where: { courierId: { in: courierIds }, rateType: b.rateType } }),
   ]);
   const quotes = [];
   const unmatched: { card: string; courier: string; reason: string }[] = [];
   for (const card of chosen) {
+    const p = pricing.find((x) => x.courierId === card.courierId);
+    if (!p) {
+      unmatched.push({ card: card.name, courier: card.courier.name, reason: `ESS, FSC and GST for ${RATE_TYPE_NAMES[b.rateType]} rates aren't set for ${card.courier.name} (Settings → Courier Rate Management → Couriers).` });
+      continue;
+    }
+    if (card.currency !== "INR") {
+      unmatched.push({ card: card.name, courier: card.courier.name, reason: `Its prices are in ${card.currency}; ESS is in ₹, so it can't be priced.` });
+      continue;
+    }
     const own = entries.filter((e) => e.rateCardId === card.id);
     const onList = listed.find((z) => z.rateCardId === card.id);
     const zone = onList ? { key: onList.zoneKey, label: own.find((e) => e.zoneKey === onList.zoneKey)?.zone ?? onList.zone, via: `${onList.destination} is in zone ${onList.zone} (${onList.cell})` } : (() => {
@@ -354,8 +389,8 @@ ratesRouter.post("/calculator/quote", calculator, async (req, res) => {
       unmatched.push({ card: card.name, courier: card.courier.name, reason: `No rate for ${weight.chargeableKg} kg to ${zone.label}.` });
       continue;
     }
-    const { lines, total } = breakdown(freight.amount, { fuelPercent: str(card.fuelPercent), gstPercent: str(card.gstPercent), gstIncluded: card.gstIncluded, charges: card.charges as Charge[] });
     quotes.push({
+      rateType: card.rateType,
       card: { id: card.id, name: card.name, service: card.service, contents: card.contents, scope: card.scope, origin: card.origin, currency: card.currency, effectiveFrom: card.effectiveFrom.toISOString().slice(0, 10), effectiveTo: card.effectiveTo?.toISOString().slice(0, 10) ?? null, file: card.import?.fileName ?? null },
       courier: card.courier,
       account: card.account,
@@ -363,9 +398,7 @@ ratesRouter.post("/calculator/quote", calculator, async (req, res) => {
       zoneFound: zone.via,
       weight,
       weightRule: rule && { service: rule.service, divisor: rule.divisor, useVolumetric: rule.useVolumetric, minChargeableKg: rule.minChargeableKg, steps: rule.steps },
-      freight: { amount: freight.amount, basis: freight.basis, cell: freight.entry.cell },
-      lines,
-      total,
+      ...priceFor(freight.amount, { ess: p.ess.toString(), fscPercent: p.fscPercent.toString(), gstPercent: p.gstPercent.toString() }),
     });
   }
   quotes.sort((a, b) => Number(a.total) - Number(b.total));

@@ -17,7 +17,7 @@ const TABLES = [
   "audit_logs", "notifications", "customer_activities", "customer_attachments", "customers", "reminders", "follow_ups", "lead_activities", "lead_attachments", "leads",
   "lead_statuses", "lead_sources", "password_resets", "sessions", "users", "role_permissions", "roles", "permissions",
   "shipment_import_rows", "shipment_imports", "shipments", "import_mappings",
-  "rate_entries", "rate_zones", "rate_cards", "rate_import_sheets", "rate_imports", "weight_rules", "courier_accounts", "couriers",
+  "rate_entries", "rate_zones", "rate_cards", "rate_import_sheets", "rate_imports", "weight_rules", "courier_accounts", "courier_pricing", "couriers",
 ];
 
 export async function resetDb() {

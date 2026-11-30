@@ -589,7 +589,7 @@ model ImportMapping {
 
 // ---------- Courier rate management (Settings → Courier Rate Management) ----------
 // Couriers, their accounts, how each works out the weight it charges for, and their rate cards, all entered or
-// uploaded by administrators: no courier, price, weight slab or charge is built in. The DTDC Calculator reads these.
+// uploaded by administrators: no courier, price, weight slab or charge is built in. The Rate Calculator reads these.
 
 model Courier {
   id        String   @id @default(uuid()) @db.Uuid
@@ -601,8 +601,32 @@ model Courier {
   accounts    CourierAccount[]
   weightRules WeightRule[]
   rateCards   RateCard[]
+  pricing     CourierPricing[]
 
   @@map("couriers")
+}
+
+// The rate types: each has its own rate cards and its own ESS, FSC and GST per courier.
+enum RateType {
+  b2b
+  dc
+  co_courier
+}
+
+// What the calculator adds to a courier's rate-card price, for one rate type: price = base + ESS + FSC (% of the base),
+// then GST (% of that price). A rate type without a row here isn't priced for the courier.
+model CourierPricing {
+  courierId  String   @map("courier_id") @db.Uuid
+  rateType   RateType @map("rate_type")
+  ess        Decimal  @db.Decimal(14, 2) // ₹, fixed
+  fscPercent Decimal  @map("fsc_percent") @db.Decimal(7, 3)
+  gstPercent Decimal  @map("gst_percent") @db.Decimal(7, 3)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  courier Courier @relation(fields: [courierId], references: [id], onDelete: Cascade)
+
+  @@id([courierId, rateType])
+  @@map("courier_pricing")
 }
 
 // A customer account with a courier (its own negotiated rates). Rate cards without one are the courier's general rates.
@@ -664,6 +688,7 @@ model RateCard {
   courierId     String       @map("courier_id") @db.Uuid
   accountId     String?      @map("account_id") @db.Uuid // null: the courier's general rates
   name          String
+  rateType      RateType     @default(b2b) @map("rate_type")
   scope         RateScope
   service       String       @default("")
   contents      RateContents @default(any)
@@ -672,6 +697,8 @@ model RateCard {
   effectiveFrom DateTime     @map("effective_from") @db.Date
   effectiveTo   DateTime?    @map("effective_to") @db.Date
   active        Boolean      @default(true)
+  // ponytail: fuelPercent, gstPercent, gstIncluded and charges are no longer used (since 2026-11-30 the courier's
+  // CourierPricing replaces them); kept so no data is lost; drop them in a later migration once the client agrees.
   fuelPercent   Decimal?     @map("fuel_percent") @db.Decimal(7, 3) // fuel surcharge, on the freight
   gstPercent    Decimal?     @map("gst_percent") @db.Decimal(7, 3)
   gstIncluded   Boolean      @default(false) @map("gst_included") // the card's prices include GST

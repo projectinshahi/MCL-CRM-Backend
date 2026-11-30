@@ -1,8 +1,7 @@
 import { Prisma } from "../../generated/prisma/client.ts";
 
 // The price of a shipment from a rate card, in exact decimals: the chargeable weight (the courier's weight rule), the
-// freight for it (the card's slabs), then the card's charges. Amounts are rounded to the paisa line by line, half up,
-// and the total is the sum of the lines shown, so the breakdown always adds up.
+// base price for it (the card's slabs), then the courier's ESS, FSC and GST for the rate type (priceFor).
 
 const D = Prisma.Decimal;
 type Decimal = Prisma.Decimal;
@@ -67,32 +66,19 @@ export function freightFor(entries: PriceEntry[], kg: string): Freight | null {
   return null;
 }
 
-export type Charge = { label: string; type: "fixed" | "percent"; value: string };
-export type CardCharges = { fuelPercent: string | null; gstPercent: string | null; gstIncluded: boolean; charges: Charge[] };
-export type Line = { label: string; rate: string | null; amount: string };
+export type Pricing = { ess: string; fscPercent: string; gstPercent: string };
+export type Price = { price: string; gstPercent: string; gst: string; total: string };
 
 const money = (d: Decimal) => d.toDecimalPlaces(2, D.ROUND_HALF_UP);
 
-/** The breakdown: freight, fuel surcharge (on the freight), other charges, GST (on all of those, unless included), total. */
-export function breakdown(freight: string, card: CardCharges): { lines: Line[]; total: string } {
-  const f = new D(freight);
-  const lines: Line[] = [{ label: "Freight", rate: null, amount: money(f).toFixed(2) }];
-  let subtotal = money(f);
-  if (card.fuelPercent && !new D(card.fuelPercent).isZero()) {
-    const fuel = money(f.mul(card.fuelPercent).div(100));
-    lines.push({ label: "Fuel surcharge", rate: `${new D(card.fuelPercent)}%`, amount: fuel.toFixed(2) });
-    subtotal = subtotal.plus(fuel);
-  }
-  for (const c of card.charges) {
-    const amount = money(c.type === "percent" ? f.mul(c.value).div(100) : new D(c.value));
-    lines.push({ label: c.label, rate: c.type === "percent" ? `${new D(c.value)}%` : null, amount: amount.toFixed(2) });
-    subtotal = subtotal.plus(amount);
-  }
-  if (card.gstIncluded) lines.push({ label: "GST", rate: "included in the rates", amount: "0.00" });
-  else if (card.gstPercent && !new D(card.gstPercent).isZero()) {
-    const gst = money(subtotal.mul(card.gstPercent).div(100));
-    lines.push({ label: "GST", rate: `${new D(card.gstPercent)}%`, amount: gst.toFixed(2) });
-    subtotal = subtotal.plus(gst);
-  }
-  return { lines, total: subtotal.toFixed(2) };
+/**
+ * The customer's price from the rate card's base price and the courier's pricing for the rate type:
+ * FSC = base × FSC %; price = base + ESS + FSC; GST = price × GST %; total = price + GST. The price and GST are
+ * rounded to the paisa (half up), so price + GST is the total shown. Base, ESS and FSC are never returned on their own.
+ */
+export function priceFor(base: string, p: Pricing): Price {
+  const b = new D(base);
+  const price = money(b.plus(p.ess).plus(b.mul(p.fscPercent).div(100)));
+  const gst = money(price.mul(p.gstPercent).div(100));
+  return { price: price.toFixed(2), gstPercent: new D(p.gstPercent).toString(), gst: gst.toFixed(2), total: price.plus(gst).toFixed(2) };
 }

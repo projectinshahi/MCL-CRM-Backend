@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { breakdown, chargeableWeight, freightFor, type PriceEntry } from "../../src/modules/rates/calc.ts";
+import { chargeableWeight, freightFor, priceFor, type PriceEntry } from "../../src/modules/rates/calc.ts";
 import { destKey, detectZoneList, readPrice, readTable, readWeightLabel, readZones, suggestTables, zoneKey } from "../../src/modules/rates/parse.ts";
 import type { Cell } from "../../src/lib/excel.ts";
 
@@ -144,15 +144,11 @@ describe("pricing a shipment", () => {
     expect(freightFor(canada, "0.90718474")).toMatchObject({ amount: "4005.0296" }); // 2 lb × 2002.5148
   });
 
-  it("adds fuel on the freight and GST on the whole, line by line to the paisa", () => {
-    const b = breakdown("2596.89", { fuelPercent: "29", gstPercent: "18", gstIncluded: false, charges: [{ label: "Remote area", type: "fixed", value: "150" }] });
-    expect(b.lines).toEqual([
-      { label: "Freight", rate: null, amount: "2596.89" },
-      { label: "Fuel surcharge", rate: "29%", amount: "753.10" }, // 753.0981
-      { label: "Remote area", rate: null, amount: "150.00" },
-      { label: "GST", rate: "18%", amount: "630.00" }, // 18% of 3499.99 = 629.9982
-    ]);
-    expect(b.total).toBe("4129.99");
-    expect(breakdown("1555", { fuelPercent: null, gstPercent: "18", gstIncluded: true, charges: [] })).toEqual({ lines: [{ label: "Freight", rate: null, amount: "1555.00" }, { label: "GST", rate: "included in the rates", amount: "0.00" }], total: "1555.00" });
+  it("prices = base + ESS + FSC (% of the base), then GST on the price, to the paisa; base, ESS and FSC aren't shown", () => {
+    // FSC 753.0981; price 2596.89 + 150 + 753.0981 = 3499.9881; GST 18% of 3499.99 = 629.9982
+    expect(priceFor("2596.89", { ess: "150", fscPercent: "29", gstPercent: "18" })).toEqual({ price: "3499.99", gstPercent: "18", gst: "630.00", total: "4129.99" });
+    expect(priceFor("1555", { ess: "0", fscPercent: "0", gstPercent: "0" })).toEqual({ price: "1555.00", gstPercent: "0", gst: "0.00", total: "1555.00" });
+    // A per-lb base keeps its 4 decimals until the price is rounded: 4005.0296 + 400.50296 = 4405.53256
+    expect(priceFor("4005.0296", { ess: "0", fscPercent: "10", gstPercent: "18.5" })).toEqual({ price: "4405.53", gstPercent: "18.5", gst: "815.02", total: "5220.55" });
   });
 });

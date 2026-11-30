@@ -8,7 +8,7 @@ export const PERMISSIONS = [
   { code: "follow_ups", label: "Follow Ups" },
   { code: "users", label: "Users" },
   { code: "notifications", label: "Notifications" },
-  { code: "calculator", label: "DTDC Calculator" },
+  { code: "calculator", label: "Rate Calculator" },
   { code: "operations", label: "Operations" },
   { code: "modules", label: "Modules" },
   { code: "settings", label: "Settings" },
