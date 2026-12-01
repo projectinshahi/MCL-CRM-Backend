@@ -48,7 +48,7 @@ describe.skipIf(!hasDb)("report downloads", () => {
     const high = csv(await boss.agent.get(`${API}/leads/export`).query({ priority: "high" }));
     expect(high).toHaveLength(3);
     expect(high[1]!.slice(0, 4)).toEqual(["'=HYPERLINK(\"http://x\")", "New", "high", "1500000.50"]); // shown as text, never run
-    expect(high[1]![10]).toBe('Malabar, Spices "Intl"');
+    expect(high[1]![11]).toBe('Malabar, Spices "Intl"'); // Company (after Rate, added 2026-12)
 
     const log = await prisma.auditLog.findFirstOrThrow({ where: { action: "leads_exported", actorId: boss.user.id } });
     expect(log.after).toEqual({ rows: 27, filters: [] });

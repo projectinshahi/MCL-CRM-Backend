@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { audit } from "../../lib/audit.ts";
+import { COUNTRIES } from "../../lib/countries.ts";
 import { AppError, notFound } from "../../lib/errors.ts";
 import { idParam, text } from "../../lib/http.ts";
 import { prisma } from "../../lib/prisma.ts";
@@ -68,6 +69,61 @@ settingsRouter.delete("/settings/lead-sources/:id", requirePermission("settings"
     audit(prisma, { actorId: me(req).id, action: inUse ? "lead_source_deactivated" : "lead_source_deleted", entityType: "lead_source", entityId: id, before: { name: source.name }, ip: req.ip }),
   ]);
   res.status(204).end();
+});
+
+// ---------- Services (/settings/services): what a lead is for, managed like the lead sources ----------
+
+// Any signed-in user: lead forms and filters need the list.
+settingsRouter.get("/settings/services", requireAuth, async (_req, res) => {
+  res.json(await prisma.service.findMany({ select: { id: true, name: true, active: true }, orderBy: [{ createdAt: "asc" }, { name: "asc" }] }));
+});
+
+settingsRouter.post("/settings/services", requirePermission("settings"), async (req, res) => {
+  const { name } = nameBody.parse(req.body);
+  const existing = await prisma.service.findFirst({ where: { name: { equals: name, mode: "insensitive" } } });
+  if (existing?.active) throw duplicate();
+  // Re-adding a service that was deactivated (because leads used it) brings it back rather than making a second one.
+  const service = existing ? await prisma.service.update({ where: { id: existing.id }, data: { active: true } }) : await prisma.service.create({ data: { name } });
+  await audit(prisma, { actorId: me(req).id, action: "service_added", entityType: "service", entityId: service.id, after: { name: service.name }, ip: req.ip });
+  res.status(201).json({ id: service.id, name: service.name, active: service.active });
+});
+
+// Rename: leads keep the service (they hold its id), now shown with the new name.
+settingsRouter.patch("/settings/services/:id", requirePermission("settings"), async (req, res) => {
+  const id = idParam(req);
+  const { name } = nameBody.parse(req.body);
+  const [service, clash] = await Promise.all([
+    prisma.service.findUnique({ where: { id } }),
+    prisma.service.findFirst({ where: { id: { not: id }, name: { equals: name, mode: "insensitive" } }, select: { id: true } }),
+  ]);
+  if (!service?.active) throw notFound("Service");
+  if (clash) throw duplicate();
+  if (service.name === name) return void res.json({ id, name, active: true });
+  await prisma.$transaction([
+    prisma.service.update({ where: { id }, data: { name } }),
+    audit(prisma, { actorId: me(req).id, action: "service_renamed", entityType: "service", entityId: id, before: { name: service.name }, after: { name }, ip: req.ip }),
+  ]);
+  res.json({ id, name, active: true });
+});
+
+// In use → deactivated (hidden from new leads, kept on old ones); unused → deleted.
+settingsRouter.delete("/settings/services/:id", requirePermission("settings"), async (req, res) => {
+  const id = idParam(req);
+  const service = await prisma.service.findUnique({ where: { id } });
+  if (!service) throw notFound("Service");
+  const inUse = (await prisma.lead.count({ where: { serviceId: id } })) > 0;
+  await prisma.$transaction([
+    inUse ? prisma.service.update({ where: { id }, data: { active: false } }) : prisma.service.delete({ where: { id } }),
+    audit(prisma, { actorId: me(req).id, action: inUse ? "service_deactivated" : "service_deleted", entityType: "service", entityId: id, before: { name: service.name }, ip: req.ip }),
+  ]);
+  res.status(204).end();
+});
+
+// ---------- Countries: the Destination dropdown of the lead forms ----------
+
+const COUNTRY_NAMES = COUNTRIES.map(([, name]) => name).sort((a, b) => a.localeCompare(b, "en"));
+settingsRouter.get("/settings/countries", requireAuth, (_req, res) => {
+  res.json(COUNTRY_NAMES);
 });
 
 // ---------- Lead statuses (/settings/lead-status) = pipeline columns ----------

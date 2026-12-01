@@ -94,8 +94,8 @@ describe.skipIf(!hasDb)("one-statement writes", () => {
     expect(off.body.status).toBe("inactive");
     const { attachments: _a, leads: _l, hiddenLeads: _h, ...read } = (await agent.get(`${API}/customers/${id}`)).body;
     expect(off.body).toEqual(read);
-    const edited = await agent.patch(`${API}/customers/${id}`).send({ name: "Asha K", type: "direct", status: "active" });
-    expect(edited.body).toMatchObject({ name: "Asha K", type: "direct", status: "active" });
+    const edited = await agent.patch(`${API}/customers/${id}`).send({ name: "Asha K", type: "dc", status: "active" });
+    expect(edited.body).toMatchObject({ name: "Asha K", type: "dc", status: "active" });
     expect(await prisma.auditLog.count({ where: { action: "customer_updated", entityId: id } })).toBe(2);
   });
 });

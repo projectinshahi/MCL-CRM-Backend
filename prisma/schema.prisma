@@ -29,9 +29,17 @@ enum PaymentStatus {
   completed
 }
 
+// The same three as the rate types (RateType). "dc" (direct customer) was "direct" until 2026-12.
 enum CustomerType {
-  direct
   b2b
+  dc
+  co_courier
+}
+
+// The unit a lead's product dimensions were entered in.
+enum DimensionUnit {
+  cm
+  inch
 }
 
 enum ShipmentType {
@@ -189,6 +197,18 @@ model LeadSource {
   @@map("lead_sources")
 }
 
+// The services a lead can be for (Settings → Services), managed like lead sources: one row per name.
+model Service {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @unique
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  leads Lead[]
+
+  @@map("services")
+}
+
 model LeadStatus {
   id        String   @id @default(uuid()) @db.Uuid
   name      String   @unique
@@ -203,42 +223,51 @@ model LeadStatus {
 }
 
 model Lead {
-  id                         String        @id @default(uuid()) @db.Uuid
+  id                         String         @id @default(uuid()) @db.Uuid
   title                      String
   description                String?
   address                    String?
   district                   String?
-  contactName                String?       @map("contact_name")
-  contactPhone               String?       @map("contact_phone")
-  contactEmail               String?       @map("contact_email")
-  customerType               CustomerType? @map("customer_type")
-  companyName                String?       @map("company_name")
-  companyLocation            String?       @map("company_location")
-  companyEmail               String?       @map("company_email")
-  sourceId                   String?       @map("source_id") @db.Uuid
-  statusId                   String        @map("status_id") @db.Uuid
-  priority                   Priority      @default(low)
-  expectedValue              Decimal?      @map("expected_value") @db.Decimal(14, 2)
-  paymentStatus              PaymentStatus @default(pending) @map("payment_status")
-  ownerId                    String?       @map("owner_id") @db.Uuid
-  createdById                String        @map("created_by") @db.Uuid
-  shipmentDestinationCountry String?       @map("shipment_destination_country")
-  shipmentCommodity          String?       @map("shipment_commodity")
-  shipmentType               ShipmentType? @map("shipment_type")
-  shipmentWeightKg           Decimal?      @map("shipment_weight_kg") @db.Decimal(10, 3)
-  shipmentVolume             String?       @map("shipment_volume")
-  shipmentPickupLocation     String?       @map("shipment_pickup_location")
-  shipmentDeliveryLocation   String?       @map("shipment_delivery_location")
-  version                    Int           @default(1)
-  deletedAt                  DateTime?     @map("deleted_at") @db.Timestamptz(3)
-  createdAt                  DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt                  DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  contactName                String?        @map("contact_name")
+  contactPhone               String?        @map("contact_phone")
+  contactEmail               String?        @map("contact_email")
+  customerType               CustomerType?  @map("customer_type")
+  companyName                String?        @map("company_name")
+  companyLocation            String?        @map("company_location")
+  companyEmail               String?        @map("company_email")
+  sourceId                   String?        @map("source_id") @db.Uuid
+  statusId                   String         @map("status_id") @db.Uuid
+  priority                   Priority       @default(low)
+  expectedValue              Decimal?       @map("expected_value") @db.Decimal(14, 2)
+  rate                       Decimal?       @db.Decimal(14, 2) // ₹, the rate quoted for this lead (not its expected value)
+  paymentStatus              PaymentStatus  @default(pending) @map("payment_status")
+  ownerId                    String?        @map("owner_id") @db.Uuid
+  createdById                String         @map("created_by") @db.Uuid
+  shipmentDestinationCountry String?        @map("shipment_destination_country")
+  shipmentCommodity          String?        @map("shipment_commodity")
+  shipmentType               ShipmentType?  @map("shipment_type")
+  shipmentWeightKg           Decimal?       @map("shipment_weight_kg") @db.Decimal(10, 3)
+  shipmentVolume             String?        @map("shipment_volume")
+  shipmentPickupLocation     String?        @map("shipment_pickup_location")
+  shipmentDeliveryLocation   String?        @map("shipment_delivery_location")
+  serviceId                  String?        @map("service_id") @db.Uuid
+  quantity                   Int?
+  // The product's dimensions, in the unit they were entered in: all four set, or none.
+  dimensionLength            Decimal?       @map("dimension_length") @db.Decimal(10, 2)
+  dimensionWidth             Decimal?       @map("dimension_width") @db.Decimal(10, 2)
+  dimensionHeight            Decimal?       @map("dimension_height") @db.Decimal(10, 2)
+  dimensionUnit              DimensionUnit? @map("dimension_unit")
+  version                    Int            @default(1)
+  deletedAt                  DateTime?      @map("deleted_at") @db.Timestamptz(3)
+  createdAt                  DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                  DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
   // The customer this lead was converted into (POST /leads/:id/convert). Several leads can belong to one customer
   // (repeat business); the link is set once and kept, whatever happens to the lead's stage afterwards.
-  customerId                 String?       @map("customer_id") @db.Uuid
-  convertedAt                DateTime?     @map("converted_at") @db.Timestamptz(3)
+  customerId                 String?        @map("customer_id") @db.Uuid
+  convertedAt                DateTime?      @map("converted_at") @db.Timestamptz(3)
 
   source          LeadSource?      @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  service         Service?         @relation(fields: [serviceId], references: [id], onDelete: Restrict)
   status          LeadStatus       @relation(fields: [statusId], references: [id], onDelete: Restrict)
   owner           User?            @relation("LeadOwner", fields: [ownerId], references: [id], onDelete: Restrict)
   createdBy       User             @relation("LeadCreator", fields: [createdById], references: [id], onDelete: Restrict)
@@ -255,6 +284,7 @@ model Lead {
   @@index([sourceId])
   @@index([createdAt(sort: Desc)])
   @@index([customerId])
+  @@index([serviceId])
   @@map("leads")
 }
 

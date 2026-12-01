@@ -3,22 +3,41 @@ import { Router, type Request } from "express";
 import { z } from "zod";
 import { storageConfigured } from "../../config/env.ts";
 import { Prisma } from "../../generated/prisma/client.ts";
+import { CustomerType, DimensionUnit } from "../../generated/prisma/enums.ts";
+import { COUNTRIES } from "../../lib/countries.ts";
 import { AppError, invalid, isUniqueViolation, notFound } from "../../lib/errors.ts";
 import { checkFile, type FileKind } from "../../lib/files.ts";
-import { todayIST, toMoney } from "../../lib/format.ts";
+import { addDays, todayIST, toMoney } from "../../lib/format.ts";
 import { inBatches, sendCsv } from "../../lib/csv.ts";
 import { audit } from "../../lib/audit.ts";
-import { blankToNull, email, idParam, listOf, money, optText, pageQuery, paged, phone, searchQ, text, weightKg } from "../../lib/http.ts";
+import { blankToNull, dateOnlyStr, email, idParam, listOf, money, optText, pageQuery, paged, phone, searchQ, text, weightKg } from "../../lib/http.ts";
 import { notify, type Notice } from "../../lib/notify.ts";
 import { prisma } from "../../lib/prisma.ts";
 import * as storage from "../../lib/storage.ts";
 import { discard, multipartFiles, originalSizes, streamAttachment, uploadAll, type Upload } from "../../lib/uploads.ts";
 import { insertRows, updateWithHistory } from "../../lib/write.ts";
 import { me, requirePermission, seesAll } from "../../middleware/auth.ts";
+import { customerScope } from "../customers/routes.ts";
 import { scheduleReminders } from "../notifications/reminders.ts";
 
 const PRIORITIES = ["low", "medium", "high"] as const;
 const SHIPMENT_TYPES = ["air", "water"] as const;
+/** The customer types as people read them (the values are the CustomerType enum: the same as the rate types). */
+export const CUSTOMER_TYPE_LABELS: Record<CustomerType, string> = { b2b: "B2B", dc: "DC", co_courier: "Co-Courier" };
+const UNIT_LABELS: Record<DimensionUnit, string> = { cm: "cm", inch: "in" };
+
+/**
+ * A destination as the country list writes it (any case accepted), or the lead's current value kept exactly as it is:
+ * older leads hold free text ("UK", "GCC") that stays until someone picks a country. undefined: unchanged; null: cleared.
+ */
+const COUNTRY_NAMES = new Map(COUNTRIES.map(([, name]) => [name.toLowerCase(), name]));
+function destinationOf(value: string | null | undefined, current?: string | null) {
+  if (value == null || value === current) return value;
+  const name = COUNTRY_NAMES.get(value.toLowerCase());
+  if (!name) throw invalid({ "shipment.destinationCountry": "Choose a country from the list" });
+  return name;
+}
+const dayStart = (day: string) => new Date(`${day}T00:00:00+05:30`); // India keeps +05:30 all year
 
 /** Leads the caller may see: not deleted, and owned by them unless their role has "all_records". */
 export const leadScope = (req: Request): Prisma.LeadWhereInput => ({
@@ -30,6 +49,7 @@ export const leadInclude = {
   source: { select: { id: true, name: true } },
   status: { select: { id: true, name: true, isWon: true, isLost: true } },
   owner: { select: { id: true, name: true } },
+  service: { select: { id: true, name: true } },
   customer: { select: { id: true, code: true, name: true, deletedAt: true } }, // set once the lead is converted
 } satisfies Prisma.LeadInclude;
 // The detail view (and a create's reply) also lists the lead's files; lists and the pipeline never load them.
@@ -50,6 +70,7 @@ export const toLead = (l: LeadRow) => ({
   status: l.status,
   priority: l.priority,
   expectedValue: toMoney(l.expectedValue),
+  rate: toMoney(l.rate),
   paymentStatus: l.paymentStatus,
   owner: l.owner,
   shipment: {
@@ -61,6 +82,13 @@ export const toLead = (l: LeadRow) => ({
     pickupLocation: l.shipmentPickupLocation,
     deliveryLocation: l.shipmentDeliveryLocation,
   },
+  service: l.service,
+  quantity: l.quantity,
+  // All four or none (the API never stores part of a set)
+  dimensions:
+    l.dimensionUnit && l.dimensionLength && l.dimensionWidth && l.dimensionHeight
+      ? { length: Number(l.dimensionLength), width: Number(l.dimensionWidth), height: Number(l.dimensionHeight), unit: l.dimensionUnit }
+      : null,
   // The customer this lead was converted into; `deleted` when that customer has since been deleted.
   customer: l.customer && { id: l.customer.id, code: l.customer.code, name: l.customer.name, deleted: l.customer.deletedAt !== null },
   convertedAt: l.convertedAt,
@@ -92,6 +120,17 @@ export function fromLead(l: Partial<Prisma.LeadGetPayload<object>>) {
   };
 }
 
+const quantity = z
+  .union([z.number(), z.string().trim()])
+  .transform(String)
+  .pipe(z.string().regex(/^[1-9]\d{0,5}$/, "Enter a whole number from 1 to 999999"))
+  .transform(Number);
+const size = z
+  .union([z.number(), z.string().trim()])
+  .transform(String)
+  .pipe(z.string().regex(/^\d{1,6}(\.\d{1,2})?$/, "Enter a size with at most 2 decimals"))
+  .refine((v) => Number(v) > 0, "Enter a size above 0");
+
 // .strict() everywhere: unknown keys (paymentStatus, createdById, deletedAt…) are rejected, not silently stored.
 const fields = {
   title: text(200),
@@ -99,13 +138,18 @@ const fields = {
   address: optText(500),
   district: optText(100),
   contact: z.object({ name: optText(120), phone: blankToNull(phone), email: blankToNull(email) }).strict().optional(),
-  customerType: blankToNull(z.enum(["direct", "b2b"])),
+  customerType: blankToNull(z.enum(CustomerType, "Choose B2B, DC or Co-Courier")),
   company: z.object({ name: optText(160), location: optText(160), email: blankToNull(email) }).strict().optional(),
   sourceId: blankToNull(z.uuid()),
   ownerId: z.uuid().optional(),
   statusId: z.uuid().optional(),
   priority: z.enum(PRIORITIES).optional(),
   expectedValue: blankToNull(money),
+  rate: blankToNull(money),
+  serviceId: blankToNull(z.uuid()),
+  quantity: blankToNull(quantity),
+  // null clears them; length, width, height and unit always travel together
+  dimensions: z.object({ length: size, width: size, height: size, unit: z.enum(DimensionUnit, "Choose cm or inch") }).strict().nullable().optional(),
   shipment: z
     .object({
       destinationCountry: optText(80),
@@ -121,7 +165,8 @@ const fields = {
     .optional(),
 };
 // id: chosen by the form, so a resubmit or a retry after a lost response finds the lead already saved (idempotent).
-const createBody = z.object({ ...fields, id: z.uuid().optional() }).strict();
+// customerId: an existing customer the new lead belongs to (repeat business), instead of a new customer made from it.
+const createBody = z.object({ ...fields, id: z.uuid().optional(), customerId: z.uuid("Choose a customer").optional() }).strict();
 const updateBody = z.object({ ...fields, title: fields.title.optional(), version: z.number().int().min(1).optional() }).strict();
 type LeadInput = z.infer<typeof updateBody>;
 
@@ -138,6 +183,15 @@ function toColumns(b: LeadInput) {
     statusId: b.statusId,
     priority: b.priority,
     expectedValue: b.expectedValue,
+    rate: b.rate,
+    serviceId: b.serviceId,
+    quantity: b.quantity,
+    ...(b.dimensions !== undefined && {
+      dimensionLength: b.dimensions?.length ?? null,
+      dimensionWidth: b.dimensions?.width ?? null,
+      dimensionHeight: b.dimensions?.height ?? null,
+      dimensionUnit: b.dimensions?.unit ?? null,
+    }),
     contactName: b.contact?.name,
     contactPhone: b.contact?.phone,
     contactEmail: b.contact?.email,
@@ -155,16 +209,17 @@ function toColumns(b: LeadInput) {
   return Object.fromEntries(Object.entries(cols).filter(([, v]) => v !== undefined)) as Prisma.LeadUncheckedUpdateInput;
 }
 
-type Refs = { sourceId?: string | null; statusId?: string; ownerId?: string };
+type Refs = { sourceId?: string | null; statusId?: string; ownerId?: string; serviceId?: string | null };
 
 /** The references named, loaded in parallel (one round trip); the status and owner as a lead includes them. */
 async function loadReferences(refs: Refs) {
-  const [source, status, owner] = await Promise.all([
+  const [source, status, owner, service] = await Promise.all([
     refs.sourceId ? prisma.leadSource.findUnique({ where: { id: refs.sourceId }, select: { active: true } }) : null,
     refs.statusId ? prisma.leadStatus.findUnique({ where: { id: refs.statusId }, select: leadInclude.status.select }) : null,
     refs.ownerId ? prisma.user.findUnique({ where: { id: refs.ownerId }, select: { id: true, name: true, status: true } }) : null,
+    refs.serviceId ? prisma.service.findUnique({ where: { id: refs.serviceId }, select: { active: true } }) : null,
   ]);
-  return { source, status, owner };
+  return { source, status, owner, service };
 }
 
 /** Refuses the references in `refs` that are unknown or inactive; pass only those being set or changed. */
@@ -173,6 +228,7 @@ function refuseBadReferences(refs: Refs, found: Awaited<ReturnType<typeof loadRe
   if (refs.sourceId && !found.source?.active) problems.sourceId = "Unknown or inactive lead source";
   if (refs.statusId && !found.status) problems.statusId = "Unknown lead status";
   if (refs.ownerId && found.owner?.status !== "active") problems.ownerId = "Owner must be an active user";
+  if (refs.serviceId && !found.service?.active) problems.serviceId = "Unknown or inactive service";
   if (Object.keys(problems).length) throw invalid(problems);
 }
 
@@ -224,9 +280,14 @@ async function findLead(req: Request, id: string) {
 
 const listFilters = z.object({
   q: searchQ,
-  sourceId: z.uuid().optional(),
+  sourceId: z.union([z.uuid(), z.literal("none")]).optional(), // "none": leads without a source
   statusId: z.uuid().optional(),
+  stage: z.enum(["active", "won", "lost"]).optional(), // active: in a stage neither won nor lost (as the dashboard counts)
   priority: z.enum(PRIORITIES).optional(),
+  serviceId: z.uuid().optional(),
+  customerType: z.enum(CustomerType).optional(),
+  from: dateOnlyStr.optional(), // created on or after this India day…
+  to: dateOnlyStr.optional(), // …and on or before this one
 });
 
 function filterWhere(req: Request, f: z.infer<typeof listFilters>): Prisma.LeadWhereInput {
@@ -234,9 +295,13 @@ function filterWhere(req: Request, f: z.infer<typeof listFilters>): Prisma.LeadW
   const priority = PRIORITIES.find((p) => p === f.q?.toLowerCase());
   return {
     ...leadScope(req),
-    sourceId: f.sourceId,
+    sourceId: f.sourceId === "none" ? null : f.sourceId,
     statusId: f.statusId,
+    ...(f.stage && { status: f.stage === "won" ? { isWon: true } : f.stage === "lost" ? { isLost: true } : { isWon: false, isLost: false } }),
     priority: f.priority,
+    serviceId: f.serviceId,
+    customerType: f.customerType,
+    ...((f.from || f.to) && { createdAt: { ...(f.from && { gte: dayStart(f.from) }), ...(f.to && { lt: dayStart(addDays(f.to, 1)) }) } }),
     ...(f.q && {
       OR: [
         { title: contains },
@@ -256,6 +321,8 @@ const SORTS = {
   oldest: { createdAt: "asc" },
   value_desc: { expectedValue: { sort: "desc", nulls: "last" } },
   value_asc: { expectedValue: { sort: "asc", nulls: "last" } },
+  rate_desc: { rate: { sort: "desc", nulls: "last" } },
+  rate_asc: { rate: { sort: "asc", nulls: "last" } },
   title: { title: "asc" },
 } satisfies Record<string, Prisma.LeadOrderByWithRelationInput>;
 
@@ -275,16 +342,49 @@ leadsRouter.get("/leads", requirePermission("leads"), async (req, res) => {
 leadsRouter.get("/leads/export", requirePermission("leads"), async (req, res) => {
   const q = listFilters.extend({ sort: z.enum(Object.keys(SORTS) as [keyof typeof SORTS]).default("newest") }).parse(req.query);
   const where = filterWhere(req, q);
-  const header = ["Title", "Stage", "Priority", "Expected value (INR)", "Payment", "Source", "Owner", "Contact name", "Contact phone", "Contact email", "Company", "Customer type", "District", "Customer ID", "Created"];
+  const header = ["Title", "Stage", "Priority", "Expected value (INR)", "Rate (INR)", "Payment", "Source", "Owner", "Contact name", "Contact phone", "Contact email", "Company", "Customer type", "Destination", "Service", "Quantity", "Dimensions", "District", "Customer ID", "Created"];
   const rows = await sendCsv(
     res,
     "leads",
     header,
     inBatches((page) => prisma.lead.findMany({ where, include: leadInclude, orderBy: [SORTS[q.sort], { id: "asc" }], ...page })),
-    (l) => [l.title, l.status.name, l.priority, l.expectedValue?.toFixed(2), l.paymentStatus, l.source?.name, l.owner?.name, l.contactName, l.contactPhone, l.contactEmail, l.companyName, l.customerType, l.district, l.customer?.code, todayIST(l.createdAt)],
+    (l) => [
+      l.title, l.status.name, l.priority, l.expectedValue?.toFixed(2), l.rate?.toFixed(2), l.paymentStatus, l.source?.name, l.owner?.name, l.contactName, l.contactPhone, l.contactEmail, l.companyName,
+      l.customerType && CUSTOMER_TYPE_LABELS[l.customerType], l.shipmentDestinationCountry, l.service?.name, l.quantity,
+      l.dimensionUnit && `${Number(l.dimensionLength)} × ${Number(l.dimensionWidth)} × ${Number(l.dimensionHeight)} ${UNIT_LABELS[l.dimensionUnit]}`,
+      l.district, l.customer?.code, todayIST(l.createdAt),
+    ],
   );
   // Who took a copy of which records (filter names only, never the search text).
   await audit(prisma, { actorId: me(req).id, action: "leads_exported", entityType: "lead", after: { rows, filters: Object.keys(q).filter((k) => q[k as keyof typeof q] && k !== "sort") }, ip: req.ip });
+});
+
+/**
+ * A dashboard report's breakdown: the leads this search and these filters cover (the same as the list and its
+ * export), by stage and by source, with their expected value and rate totals. Exact decimals.
+ */
+leadsRouter.get("/leads/breakdown", requirePermission("leads"), async (req, res) => {
+  const where = filterWhere(req, listFilters.parse(req.query));
+  const [statuses, sources, byStatus, bySource] = await Promise.all([
+    prisma.leadStatus.findMany({ orderBy: { sortOrder: "asc" }, select: leadInclude.status.select }),
+    prisma.leadSource.findMany({ select: { id: true, name: true } }),
+    prisma.lead.groupBy({ by: ["statusId"], where, _count: { _all: true }, _sum: { expectedValue: true, rate: true } }),
+    prisma.lead.groupBy({ by: ["sourceId"], where, _count: { _all: true }, _sum: { expectedValue: true } }),
+  ]);
+  const zero = new Prisma.Decimal(0);
+  const total = (key: "expectedValue" | "rate") => toMoney(byStatus.reduce((sum, g) => sum.plus(g._sum[key] ?? zero), zero));
+  res.json({
+    count: byStatus.reduce((n, g) => n + g._count._all, 0),
+    value: total("expectedValue"),
+    rate: total("rate"),
+    byStage: statuses.flatMap((status) => {
+      const g = byStatus.find((x) => x.statusId === status.id);
+      return g ? [{ status, count: g._count._all, value: toMoney(g._sum.expectedValue ?? zero) }] : [];
+    }),
+    bySource: bySource
+      .map((g) => ({ source: sources.find((x) => x.id === g.sourceId) ?? null, count: g._count._all, value: toMoney(g._sum.expectedValue ?? zero) }))
+      .sort((a, b) => b.count - a.count),
+  });
 });
 
 leadsRouter.get("/leads/pipeline", requirePermission("leads"), async (req, res) => {
@@ -327,6 +427,14 @@ function formBody(req: Request) {
   }
 }
 
+/** The existing customer a new lead is created for: one the caller may see (Customers access, within their scope). */
+async function linkableCustomer(req: Request, id: string) {
+  if (!req.auth!.permissions.has("customers")) throw new AppError(403, "FORBIDDEN", "You need Customers access to add a lead to an existing customer.");
+  const customer = await prisma.customer.findFirst({ where: { id, ...customerScope(req) }, select: { id: true, code: true } });
+  if (!customer) throw invalid({ customerId: "This customer doesn't exist or isn't yours" });
+  return customer;
+}
+
 /**
  * The lead a repeated create already saved, if the caller created it; an id used by anyone else is refused. A lead
  * made for a colleague is outside its creator's scope, so it is recognised only shortly after (a retry): refusing
@@ -345,8 +453,11 @@ async function alreadyCreated(req: Request, id: string) {
 
 leadsRouter.post("/leads", requirePermission("leads"), multipartFiles, async (req, res) => {
   const body = createBody.parse(formBody(req));
-  // The lead's customer is named after its contact, or its company (never an invented name), so one is needed.
-  if (!body.contact?.name && !body.company?.name) throw invalid({ "contact.name": "Enter the customer's name, or a company name for a B2B lead" });
+  // An existing customer it is for (repeat business): one the caller may see, which needs Customers access.
+  const linkTo = body.customerId ? await linkableCustomer(req, body.customerId) : null;
+  // Otherwise its new customer is named after its contact, or its company (never an invented name), so one is needed.
+  if (!linkTo && !body.contact?.name && !body.company?.name) throw invalid({ "contact.name": "Enter the customer's name, or a company name for a B2B lead" });
+  if (body.shipment) body.shipment.destinationCountry = destinationOf(body.shipment.destinationCountry);
   const files = (req.files as Express.Multer.File[] | undefined) ?? [];
   // Every file is checked (by content, not just its name) before anything is uploaded or saved.
   const kinds = files.map((f) => checkFile(f.originalname, f.buffer));
@@ -356,7 +467,7 @@ leadsRouter.post("/leads", requirePermission("leads"), multipartFiles, async (re
     throw new AppError(503, "UPLOADS_UNAVAILABLE", "File uploads aren't set up on the server yet. Remove the files to create the lead without them.");
 
   const [, firstStatus, done] = await Promise.all([
-    checkReferences({ sourceId: body.sourceId, statusId: body.statusId, ownerId: body.ownerId }),
+    checkReferences({ sourceId: body.sourceId, statusId: body.statusId, ownerId: body.ownerId, serviceId: body.serviceId }),
     body.statusId ? null : prisma.leadStatus.findFirst({ orderBy: { sortOrder: "asc" }, select: { id: true } }),
     body.id && files.length ? alreadyCreated(req, body.id) : null, // checked first so a retry does not upload again
   ]);
@@ -382,7 +493,7 @@ leadsRouter.post("/leads", requirePermission("leads"), multipartFiles, async (re
   const filedAt = Date.now();
   const now = new Date(filedAt);
   const ownerId = body.ownerId ?? me(req).id; // defaults to the creator so the lead stays visible to them
-  const customerId = randomUUID();
+  const customerId = linkTo?.id ?? randomUUID();
   const columns = toColumns(body);
   const { name, ...c } = fromLead({ ...(columns as Partial<Prisma.LeadGetPayload<object>>), ownerId });
   const leadRow = { ...columns, id, statusId, ownerId, createdBy: me(req).id, customerId, createdAt: now, updatedAt: now };
@@ -404,16 +515,20 @@ leadsRouter.post("/leads", requirePermission("leads"), multipartFiles, async (re
     await prisma.$queryRaw`
       WITH l AS (${insertRows("leads", [leadRow])}),
       ${fileRows.length ? Prisma.sql`f AS (${insertRows("lead_attachments", fileRows)}),` : Prisma.empty}
-      c AS (
+      c AS (${
+        linkTo
+          ? Prisma.sql`SELECT code FROM customers WHERE id = ${customerId}::uuid` // an existing customer: left exactly as it is
+          : Prisma.sql`
         INSERT INTO customers (id, name, company, phone, email, address, district, company_location, company_email, type, source_id, assigned_user_id, lead_id, created_at, updated_at)
         VALUES (${customerId}::uuid, ${name}, ${c.company}, ${c.phone}, ${c.email}, ${c.address}, ${c.district}, ${c.companyLocation}, ${c.companyEmail}, ${c.type},
                 ${c.sourceId}::uuid, ${c.assignedUserId}::uuid, ${id}::uuid, ${now}::timestamptz, ${now}::timestamptz)
-        RETURNING code
-      ), h AS (
+        RETURNING code`
+      }), h AS (
         INSERT INTO lead_activities (id, lead_id, actor_id, type, message, data, created_at)
         SELECT ${randomUUID()}::uuid, ${id}::uuid, ${me(req).id}::uuid, 'created', ${`Lead created by ${me(req).name}${withFiles}`}, NULL::jsonb, ${now}::timestamptz FROM c
         UNION ALL -- 1 ms later, so the activity list (newest first) shows it above "Lead created"
-        SELECT ${randomUUID()}::uuid, ${id}::uuid, ${me(req).id}::uuid, 'customer_created', 'Customer ' || code || ' created', ${JSON.stringify({ customerId })}::jsonb, ${new Date(filedAt + 1)}::timestamptz FROM c
+        SELECT ${randomUUID()}::uuid, ${id}::uuid, ${me(req).id}::uuid, ${linkTo ? "customer_linked" : "customer_created"},
+               ${linkTo ? "Linked to existing customer " : "Customer "} || code || ${linkTo ? "" : " created"}, ${JSON.stringify({ customerId })}::jsonb, ${new Date(filedAt + 1)}::timestamptz FROM c
       )
       SELECT code FROM c`;
   } catch (err) {
@@ -428,7 +543,7 @@ leadsRouter.post("/leads", requirePermission("leads"), multipartFiles, async (re
     key: `lead_created:${id}`,
     actorId: me(req).id,
     subject: { kind: "lead", id, label: body.title, holderId: ownerId },
-    admins: { what: "New lead", detail: `Created by ${me(req).name}, together with its customer` },
+    admins: { what: "New lead", detail: `Created by ${me(req).name}, ${linkTo ? `for customer ${linkTo.code}` : "together with its customer"}` },
     people: [{ id: ownerId, say: { what: "Lead assigned to you", detail: `Created by ${me(req).name}` } }],
   });
   const lead = await prisma.lead.findUniqueOrThrow({ where: { id }, include: detailInclude, relationLoadStrategy: "join" });
@@ -463,8 +578,10 @@ leadsRouter.patch("/leads/:id", requirePermission("leads"), async (req, res) => 
     sourceId: body.sourceId !== current.sourceId ? body.sourceId : undefined,
     statusId: body.statusId !== current.statusId ? body.statusId : undefined,
     ownerId: body.ownerId !== current.ownerId ? body.ownerId : undefined,
+    serviceId: body.serviceId !== current.serviceId ? body.serviceId : undefined,
   };
   refuseBadReferences(changed, found);
+  if (body.shipment) body.shipment.destinationCountry = destinationOf(body.shipment.destinationCountry, current.shipmentDestinationCountry);
   const columns = toColumns(body);
 
   const activities: Prisma.LeadActivityCreateManyInput[] = [];

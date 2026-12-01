@@ -3,6 +3,7 @@ import { Router, type Request } from "express";
 import { z } from "zod";
 import { storageConfigured } from "../../config/env.ts";
 import type { Prisma } from "../../generated/prisma/client.ts";
+import { CustomerType } from "../../generated/prisma/enums.ts";
 import { audit } from "../../lib/audit.ts";
 import { AppError, invalid, isUniqueViolation, notFound } from "../../lib/errors.ts";
 import { inBatches, sendCsv } from "../../lib/csv.ts";
@@ -16,7 +17,7 @@ import * as storage from "../../lib/storage.ts";
 import { discard, formArray, multipartFiles, originalSizes, streamAttachment, uploadAll, type Upload } from "../../lib/uploads.ts";
 import { updateWithHistory } from "../../lib/write.ts";
 import { me, requirePermission, seesAll } from "../../middleware/auth.ts";
-import { detailInclude, fromLead, leadInclude, leadScope, toLead, type LeadRow } from "../leads/routes.ts";
+import { CUSTOMER_TYPE_LABELS, detailInclude, fromLead, leadInclude, leadScope, toLead, type LeadRow } from "../leads/routes.ts";
 
 // Every new lead gets its customer when it is created (POST /leads, both in one transaction). Leads from before
 // that can still be converted (POST /leads/:id/convert). Customers are edited here. A customer holds the
@@ -25,7 +26,8 @@ import { detailInclude, fromLead, leadInclude, leadScope, toLead, type LeadRow }
 // conversion: editing a lead afterwards never changes its customer, and editing a customer never changes its leads.
 // Customers are deactivated, never deleted (Sprint 3). Each has a CU-00001 style code from a database sequence.
 
-const CUSTOMER_TYPES = ["direct", "b2b"] as const;
+// A customer keeps its type as text, copied from its lead: the same values as the leads' CustomerType.
+const CUSTOMER_TYPES = Object.values(CustomerType);
 
 /** Customers the caller may see: not deleted, and assigned to them unless their role has "all_records". */
 export const customerScope = (req: Request): Prisma.CustomerWhereInput => ({
@@ -116,6 +118,21 @@ customersRouter.get("/customers", requirePermission("customers"), async (req, re
   res.json({ ...listOf(rows.map(toCustomer), q, total), activeCount });
 });
 
+// A dashboard report's breakdown: the customers this search and these filters cover, by type and by source.
+customersRouter.get("/customers/breakdown", requirePermission("customers"), async (req, res) => {
+  const where = listWhere(req, listFilters.parse(req.query));
+  const [byType, bySource, sources] = await Promise.all([
+    prisma.customer.groupBy({ by: ["type"], where, _count: { _all: true } }),
+    prisma.customer.groupBy({ by: ["sourceId"], where, _count: { _all: true } }),
+    prisma.leadSource.findMany({ select: { id: true, name: true } }),
+  ]);
+  res.json({
+    count: byType.reduce((n, g) => n + g._count._all, 0),
+    byType: byType.map((g) => ({ type: g.type, count: g._count._all })).sort((a, b) => b.count - a.count),
+    bySource: bySource.map((g) => ({ source: sources.find((x) => x.id === g.sourceId) ?? null, count: g._count._all })).sort((a, b) => b.count - a.count),
+  });
+});
+
 // The customer, plus the leads converted into it that the caller may see (deal, shipment and files stay on the
 // lead and keep the lead's own access rules). `hiddenLeads` counts linked leads the caller can't open.
 // The Report button: every customer the list would show for this search and these filters (all pages), as CSV.
@@ -128,7 +145,7 @@ customersRouter.get("/customers/export", requirePermission("customers"), async (
     "customers",
     header,
     inBatches((page) => prisma.customer.findMany({ where, include: customerInclude, orderBy: [{ createdAt: "desc" }, { id: "asc" }], ...page })),
-    (c) => [c.code, c.name, c.company, c.phone, c.email, c.address, c.district, c.companyLocation, c.companyEmail, c.type, c.source?.name, c.assignee?.name, c.status, todayIST(c.createdAt), c.note],
+    (c) => [c.code, c.name, c.company, c.phone, c.email, c.address, c.district, c.companyLocation, c.companyEmail, (c.type && CUSTOMER_TYPE_LABELS[c.type as CustomerType]) ?? c.type, c.source?.name, c.assignee?.name, c.status, todayIST(c.createdAt), c.note],
   );
   await audit(prisma, { actorId: me(req).id, action: "customers_exported", entityType: "customer", after: { rows, filters: Object.keys(q).filter((k) => q[k as keyof typeof q]) }, ip: req.ip });
 });
@@ -141,7 +158,7 @@ customersRouter.get("/customers/:id", requirePermission("customers"), async (req
   const [customer, leads, linked, attachments] = await Promise.all([
     prisma.customer.findFirst({ where: { id, ...customerScope(req) }, include: customerInclude }),
     canSeeLeads
-      ? prisma.lead.findMany({ where: { ...leadScope(req), customerId: id }, include: detailInclude, orderBy: [{ convertedAt: "desc" }, { id: "asc" }] })
+      ? prisma.lead.findMany({ where: { ...leadScope(req), customerId: id }, include: detailInclude, orderBy: [{ createdAt: "desc" }, { id: "asc" }] }) // the lead history, newest first
       : [],
     prisma.lead.count({ where: { customerId: id, deletedAt: null } }),
     customerFiles(id),
@@ -161,7 +178,7 @@ const updateBody = z
     district: optText(100),
     companyLocation: optText(160),
     companyEmail: blankToNull(email),
-    type: blankToNull(z.enum(CUSTOMER_TYPES, "Choose Direct or B2B")),
+    type: blankToNull(z.enum(CUSTOMER_TYPES, "Choose B2B, DC or Co-Courier")),
     sourceId: blankToNull(z.uuid("Choose a source")),
     assignedUserId: z.uuid("Select a user"),
     status: z.enum(["active", "inactive"], "Choose Active or Inactive"),
@@ -399,7 +416,8 @@ customersRouter.post("/customers/:id/activities", requirePermission("customers")
  * company name. None of these is treated as a unique identity — the user decides. Only customers within the
  * caller's scope are considered: others are neither shown nor counted.
  */
-async function possibleMatches(req: Request, l: LeadRow) {
+type MatchFields = Pick<LeadRow, "contactEmail" | "companyEmail" | "contactPhone" | "companyName">;
+async function possibleMatches(req: Request, l: MatchFields) {
   const emails = [...new Set([l.contactEmail, l.companyEmail].filter((e): e is string => !!e).map((e) => e.toLowerCase()))];
   const company = l.companyName?.trim().toLowerCase();
   const or: Prisma.CustomerWhereInput[] = [
@@ -439,6 +457,16 @@ async function convertedResult(req: Request, l: LeadRow) {
   if (l.customer?.deletedAt) throw new AppError(409, "CUSTOMER_DELETED", "This lead was already converted, but its customer has since been deleted.");
   throw new AppError(409, "ALREADY_CONVERTED", "This lead was already converted to a customer assigned to someone else.");
 }
+
+// The Create Lead form's check before a new customer is made with the lead: existing customers with the same email,
+// phone or company name (never the name alone), so the user can add the lead to one of them instead.
+customersRouter.post("/customers/matches", requirePermission("leads"), requirePermission("customers"), async (req, res) => {
+  const b = z
+    .object({ phone: blankToNull(phone), email: blankToNull(email), companyName: optText(160), companyEmail: blankToNull(email) })
+    .strict()
+    .parse(req.body ?? {});
+  res.json(await possibleMatches(req, { contactPhone: b.phone ?? null, contactEmail: b.email ?? null, companyName: b.companyName ?? null, companyEmail: b.companyEmail ?? null }));
+});
 
 customersRouter.get("/leads/:id/conversion", requirePermission("leads"), requirePermission("customers"), async (req, res) => {
   const lead = await findConvertible(req, idParam(req));

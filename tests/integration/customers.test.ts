@@ -373,9 +373,9 @@ describe.skipIf(!hasDb)("customers", () => {
     const boss = await signedIn(["customers", "all_records"]);
     expect((await boss.agent.patch(`${API}/customers/${id}`).send({ assignedUserId: inactive.user.id })).status).toBe(422); // nor to an inactive user
 
-    const saved = await agent.patch(`${API}/customers/${id}`).send({ name: "Arshad K", phone: "98456 16545", note: "Prefers WhatsApp", type: "direct", company: "", status: "inactive" });
+    const saved = await agent.patch(`${API}/customers/${id}`).send({ name: "Arshad K", phone: "98456 16545", note: "Prefers WhatsApp", type: "dc", company: "", status: "inactive" });
     expect(saved.status).toBe(200);
-    expect(saved.body).toMatchObject({ name: "Arshad K", phone: "+919845616545", note: "Prefers WhatsApp", type: "direct", company: null, status: "inactive", district: "Ernakulam" });
+    expect(saved.body).toMatchObject({ name: "Arshad K", phone: "+919845616545", note: "Prefers WhatsApp", type: "dc", company: null, status: "inactive", district: "Ernakulam" });
     const audit = await prisma.auditLog.findFirstOrThrow({ where: { action: "customer_updated", entityId: id } });
     expect(JSON.stringify([audit.before, audit.after])).not.toMatch(/9845616545|Arshad K|WhatsApp/);
 
@@ -389,7 +389,7 @@ describe.skipIf(!hasDb)("customers", () => {
     const { agent } = await signedIn(["leads", "customers"]);
     const meta = await sourceByName("Meta Ads");
     const ca = (await agent.post(`${API}/leads`).send(b2bLead(meta.id))).body.customer;
-    const cb = (await agent.post(`${API}/leads`).send({ title: "Direct", contact: { name: "Neha" }, customerType: "direct", district: "Thrissur" })).body.customer;
+    const cb = (await agent.post(`${API}/leads`).send({ title: "Direct", contact: { name: "Neha" }, customerType: "dc", district: "Thrissur" })).body.customer;
     await agent.patch(`${API}/customers/${cb.id}`).send({ status: "inactive" });
     const ids = async (query: Record<string, string>) => (await agent.get(`${API}/customers`).query(query)).body.items.map((c: { id: string }) => c.id);
     expect(await ids({ status: "inactive" })).toEqual([cb.id]);

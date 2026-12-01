@@ -50,12 +50,15 @@ const toFollowUp = (f: Row, today: string) => ({
   createdAt: f.createdAt,
 });
 
-// "pending" and "overdue" are both stored as pending; the due date splits them.
-function statusWhere(status: "pending" | "overdue" | "completed" | undefined, today: string): Prisma.FollowUpWhereInput {
+// "pending" and "overdue" are both stored as pending; the due date splits them. "due_today": pending ones due today
+// (the dashboard's "Pending Follow Ups" figure), a part of "pending".
+const STATUSES = ["pending", "due_today", "overdue", "completed"] as const;
+function statusWhere(status: (typeof STATUSES)[number] | undefined, today: string): Prisma.FollowUpWhereInput {
   const t = parseDateOnly(today);
   if (status === "completed") return { status: "completed" };
   if (status === "overdue") return { status: "pending", dueDate: { lt: t } };
   if (status === "pending") return { status: "pending", dueDate: { gte: t } };
+  if (status === "due_today") return { status: "pending", dueDate: t };
   return {};
 }
 
@@ -74,7 +77,7 @@ const updateBody = createBody.omit({ id: true, leadId: true }).partial().strict(
 
 export const followUpsRouter = Router();
 
-const listFilters = z.object({ q: searchQ, status: z.enum(["pending", "overdue", "completed"]).optional() });
+const listFilters = z.object({ q: searchQ, status: z.enum(STATUSES).optional() });
 // Open ones first, by due date (overdue are the earliest); then completed, most recently completed first. By due
 // date alone, months of completed follow-ups filled the first pages and today's pending ones fell off them.
 const LIST_ORDER: Prisma.FollowUpOrderByWithRelationInput[] = [{ status: "asc" }, { completedAt: { sort: "desc", nulls: "first" } }, { dueDate: "asc" }, { createdAt: "asc" }, { id: "asc" }];
@@ -113,6 +116,21 @@ followUpsRouter.get("/follow-ups", requirePermission("follow_ups"), async (req, 
     prisma.followUp.count({ where: { AND: [scope, statusWhere("overdue", today)] } }),
   ]);
   res.json({ ...listOf(rows.map((r) => toFollowUp(r, today)), q, total), pendingCount, overdueCount });
+});
+
+// A dashboard report's breakdown: the follow-ups this search and status cover, by type and by assignee.
+followUpsRouter.get("/follow-ups/breakdown", requirePermission("follow_ups"), async (req, res) => {
+  const where = listWhere(req, listFilters.parse(req.query), todayIST());
+  const [byType, byAssignee] = await Promise.all([
+    prisma.followUp.groupBy({ by: ["type"], where, _count: { _all: true } }),
+    prisma.followUp.groupBy({ by: ["assignedUserId"], where, _count: { _all: true } }),
+  ]);
+  const users = await prisma.user.findMany({ where: { id: { in: byAssignee.flatMap((g) => (g.assignedUserId ? [g.assignedUserId] : [])) } }, select: { id: true, name: true } });
+  res.json({
+    count: byType.reduce((n, g) => n + g._count._all, 0),
+    byType: byType.map((g) => ({ type: g.type, label: TYPE_LABEL[g.type], count: g._count._all })).sort((a, b) => b.count - a.count),
+    byAssignee: byAssignee.map((g) => ({ assignee: users.find((u) => u.id === g.assignedUserId) ?? null, count: g._count._all })).sort((a, b) => b.count - a.count),
+  });
 });
 
 // The Report button: every follow-up the list would show for this search and status (all pages), as CSV.
