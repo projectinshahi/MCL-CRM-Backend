@@ -81,10 +81,14 @@ model User {
   roleId       String     @map("role_id") @db.Uuid
   status       UserStatus @default(active)
   lastLoginAt  DateTime?  @map("last_login_at") @db.Timestamptz(3)
+  branch       BranchAccess? // internal transfers: the branch they dispatch from / receive at (none: neither)
   createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt    DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   role              Role                 @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  transfersSent     Transfer[]           @relation("TransferCreator")
+  transfersReceived Transfer[]           @relation("TransferReceiver")
+  transfersAssigned Transfer[]           @relation("TransferAssignee")
   sessions          Session[]
   passwordResets    PasswordReset[]
   ownedLeads        Lead[]               @relation("LeadOwner")
@@ -532,6 +536,7 @@ model Shipment {
   createdBy        User            @relation("ShipmentCreator", fields: [createdById], references: [id], onDelete: Restrict)
   updatedBy        User?           @relation("ShipmentUpdater", fields: [updatedById], references: [id], onDelete: Restrict)
   lastImport       ShipmentImport? @relation(fields: [importId], references: [id], onDelete: Restrict)
+  transfers        TransferShipment[]
 
   @@index([awbNumber])
   @@index([awbNo])
@@ -541,6 +546,80 @@ model Shipment {
   @@index([salesExecutiveId])
   @@index([assignedOperatorId])
   @@map("shipments")
+}
+
+// ---------- Internal courier transfers between the branches (Operations → Internal Transfers) ----------
+
+/// The branches (warehouses) parcels move between.
+enum Branch {
+  kochi
+  kozhikode
+}
+
+/// A user's branch for internal transfers: one branch, or both ("all": admins, operations managers).
+enum BranchAccess {
+  kochi
+  kozhikode
+  all
+}
+
+enum TransferStatus {
+  in_transit // dispatched by the source branch
+  accepted // received at the destination branch
+  rejected // refused or flagged with a discrepancy on arrival (receipt_note says why)
+}
+
+model Transfer {
+  id               String         @id @default(uuid()) @db.Uuid
+  code             String         @unique @default(dbgenerated("next_transfer_code()")) // TRF-0001
+  fromBranch       Branch         @map("from_branch")
+  toBranch         Branch         @map("to_branch") // never the same as from_branch (CHECK constraint)
+  transferDate     DateTime       @default(now()) @map("transfer_date") @db.Timestamptz(3)
+  expectedDelivery DateTime?      @map("expected_delivery") @db.Date
+  carrier          String? // transit mode: Internal Fleet, Co-Courier, Air Cargo, Surface
+  reference        String? // AWB / docket / vehicle no.
+  description      String? // item / parcel description
+  quantity         Int // boxes / pieces, at least 1
+  weightKg         Decimal        @map("weight_kg") @db.Decimal(10, 3) // above 0
+  dimensionLength  Decimal?       @map("dimension_length") @db.Decimal(10, 2)
+  dimensionWidth   Decimal?       @map("dimension_width") @db.Decimal(10, 2)
+  dimensionHeight  Decimal?       @map("dimension_height") @db.Decimal(10, 2)
+  dimensionUnit    DimensionUnit? @map("dimension_unit")
+  remarks          String? // dispatch / handover notes
+  status           TransferStatus @default(in_transit)
+  receivedQuantity Int?           @map("received_quantity")
+  receiptNote      String?        @map("receipt_note") // receiving remarks, or why it was rejected / flagged
+  createdById      String         @map("created_by") @db.Uuid // dispatched by
+  assignedToId     String?        @map("assigned_to") @db.Uuid // who at the destination should receive it (none: anyone there)
+  receivedById     String?        @map("received_by") @db.Uuid // accepted (or rejected) by, at the destination
+  receivedAt       DateTime?      @map("received_at") @db.Timestamptz(3)
+  createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  createdBy  User               @relation("TransferCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  assignedTo User?              @relation("TransferAssignee", fields: [assignedToId], references: [id], onDelete: Restrict)
+  receivedBy User?              @relation("TransferReceiver", fields: [receivedById], references: [id], onDelete: Restrict)
+  shipments  TransferShipment[]
+
+  @@index([status])
+  @@index([assignedToId])
+  @@index([fromBranch])
+  @@index([toBranch])
+  @@index([transferDate(sort: Desc)])
+  @@map("transfers")
+}
+
+/// Shipments moved with a transfer (optional).
+model TransferShipment {
+  transferId String @map("transfer_id") @db.Uuid
+  shipmentId String @map("shipment_id") @db.Uuid
+
+  transfer Transfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  shipment Shipment @relation(fields: [shipmentId], references: [id], onDelete: Restrict)
+
+  @@id([transferId, shipmentId])
+  @@index([shipmentId])
+  @@map("transfer_shipments")
 }
 
 enum ShipmentImportStatus {

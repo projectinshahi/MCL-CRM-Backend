@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
 import type { Prisma } from "../../generated/prisma/client.ts";
+import { BranchAccess } from "../../generated/prisma/enums.ts";
 import { audit } from "../../lib/audit.ts";
 import { AppError, invalid, isUniqueViolation, notFound } from "../../lib/errors.ts";
 import { assertAdminRemains } from "../../lib/guards.ts";
@@ -17,12 +18,15 @@ const userSelect = {
   email: true,
   phone: true,
   status: true,
+  branch: true,
   createdAt: true,
   role: { select: { id: true, name: true } },
 } satisfies Prisma.UserSelect;
 
+// Internal transfers: the branch a user dispatches from and receives at (All: both; none: neither).
+const branch = blankToNull(z.enum(BranchAccess, "Choose Kochi, Kozhikode or All")).optional();
 const createBody = z
-  .object({ name: text(120), email, phone: blankToNull(phone), roleId: z.uuid("Select a role"), password })
+  .object({ name: text(120), email, phone: blankToNull(phone), roleId: z.uuid("Select a role"), password, branch })
   .strict();
 // password on edit: optional. Left out, null or "" all mean "keep the current one" (a form's blank field must never
 // reset it); anything else must meet the same rule as on create.
@@ -34,16 +38,18 @@ const updateBody = z
     roleId: z.uuid("Select a role"),
     status: z.enum(["active", "inactive"]),
     password: z.preprocess((v) => (v === "" || v === null ? undefined : v), password.optional()),
+    branch,
   })
   .partial()
   .strict();
 
-const snapshot = (u: { name: string; email: string; phone: string | null; status: string; role: { id: string } }) => ({
+const snapshot = (u: { name: string; email: string; phone: string | null; status: string; branch: string | null; role: { id: string } }) => ({
   name: u.name,
   email: u.email,
   phone: u.phone,
   status: u.status,
   roleId: u.role.id,
+  branch: u.branch,
 });
 
 /** Account changes go to administrators (lib/notify.ts); the key is unique per change. gone: the account was deleted. */
@@ -103,10 +109,10 @@ usersRouter.post("/users", requirePermission("users"), async (req, res) => {
   const [, role, passwordHash] = await Promise.all([assertEmailFree(body.email), findRole(body.roleId), hash(plain)]);
   // User + audit row commit atomically. The id is generated here so both inserts go in one batch, with no re-read.
   const id = randomUUID();
-  const after = { name: data.name, email: data.email, phone: data.phone ?? null, status: "active", roleId: role.id };
+  const after = { name: data.name, email: data.email, phone: data.phone ?? null, status: "active", roleId: role.id, branch: data.branch ?? null };
   const [user] = await prisma
     .$transaction([
-      prisma.user.create({ data: { id, ...data, passwordHash }, select: { id: true, name: true, email: true, phone: true, status: true, createdAt: true } }),
+      prisma.user.create({ data: { id, ...data, passwordHash }, select: { id: true, name: true, email: true, phone: true, status: true, branch: true, createdAt: true } }),
       audit(prisma, { actorId: me(req).id, action: "user_created", entityType: "user", entityId: id, after, ip: req.ip }),
     ])
     .catch((e) => {

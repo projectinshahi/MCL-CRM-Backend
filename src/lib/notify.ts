@@ -9,6 +9,8 @@ import { prisma } from "./prisma.ts";
 //  - administrators: users whose role has "users", the same definition the last-admin guard uses (lib/guards.ts), for
 //    events that pass `admins`, whoever's record it is;
 //  - the people an event names: a lead's owner, a customer's or follow-up's assignee;
+//  - a branch, for events that pass `branch` (internal transfers): users holding "transfers" whose branch is that one
+//    or "all";
 //  - everyone, for events that pass `everyone` (a new team member).
 // A row is stored whether or not the recipient's role has the Notifications page today. The page permission only
 // decides who may read them (every /notifications route requires it), so an assignment made before a role is given
@@ -24,7 +26,7 @@ import { prisma } from "./prisma.ts";
 // `key` names the event occurrence ("lead_created:<id>"): (user, key) is unique, so the same event can never notify
 // the same person twice — a retried request or save, a repeated reminder run, two API instances.
 
-type Kind = "lead" | "customer" | "follow_up" | "user" | "role";
+type Kind = "lead" | "customer" | "follow_up" | "user" | "role" | "transfer";
 /** holderId: who sees the record without "All records" (lead owner, customer/follow-up assignee). gone: deleted. */
 export type Subject = { kind: Kind; id: string; label: string; holderId: string | null; gone?: boolean };
 /** what: the event, alone or before ": <record>". detail: never names a record its readers may not open. */
@@ -35,18 +37,22 @@ export type Notice = {
   subject: Subject;
   admins?: Say;
   people?: { id: string | null | undefined; say: Say }[];
+  /** Everyone at a branch who works with internal transfers (and those with both branches). */
+  branch?: { name: "kochi" | "kozhikode"; say: Say };
   everyone?: Say;
   /** Never told, e.g. the new user about their own arrival. */
   skip?: string;
 };
 
-const PAGE = { lead: "leads", customer: "customers", follow_up: "follow_ups", user: "users", role: "users" } as const;
-const link = (s: Subject) => ({ lead: `/leads/${s.id}`, customer: `/customers/${s.id}`, follow_up: "/follow-ups", user: "/users", role: "/users/roles" })[s.kind];
+const PAGE = { lead: "leads", customer: "customers", follow_up: "follow_ups", user: "users", role: "users", transfer: "transfers" } as const;
+const link = (s: Subject) =>
+  ({ lead: `/leads/${s.id}`, customer: `/customers/${s.id}`, follow_up: "/follow-ups", user: "/users", role: "/users/roles", transfer: `/operations/transfers/${s.id}` })[s.kind];
 
 /** Whether someone with `permissions` may open the record: its page, plus "All records" or being its holder. */
 export function canOpen(permissions: Set<string>, userId: string, s: Pick<Subject, "kind" | "holderId">) {
   if (!permissions.has(PAGE[s.kind])) return false;
-  return s.kind === "user" || s.kind === "role" || permissions.has("all_records") || s.holderId === userId;
+  // Users, roles and transfers have no holder: their page is enough.
+  return s.kind === "user" || s.kind === "role" || s.kind === "transfer" || permissions.has("all_records") || s.holderId === userId;
 }
 
 /** Saves the notices' notifications now (two round trips); throws on failure. Routes use notify() instead. */
@@ -55,9 +61,20 @@ export async function deliver(notices: Notice[]) {
   const named = [...new Set(notices.flatMap((n) => n.people?.map((p) => p.id) ?? []))].filter((id): id is string => !!id);
   const holds = (code: string) => ({ role: { permissions: { some: { permissionCode: code } } } });
   const everyone = notices.some((n) => n.everyone);
+  const branches = [...new Set(notices.flatMap((n) => (n.branch ? [n.branch.name] : [])))];
+  const atBranch = (u: { branch: string | null }, permissions: Set<string>, b: string) => permissions.has("transfers") && (u.branch === b || u.branch === "all");
   const users = await prisma.user.findMany({
-    where: { status: "active", ...(!everyone && { OR: [...(notices.some((n) => n.admins) ? [holds("users")] : []), { id: { in: named } }] }) },
-    select: { id: true, role: { select: { permissions: { select: { permissionCode: true } } } } },
+    where: {
+      status: "active",
+      ...(!everyone && {
+        OR: [
+          ...(notices.some((n) => n.admins) ? [holds("users")] : []),
+          { id: { in: named } },
+          ...(branches.length ? [{ ...holds("transfers"), branch: { in: [...branches, "all" as const] } }] : []),
+        ],
+      }),
+    },
+    select: { id: true, branch: true, role: { select: { permissions: { select: { permissionCode: true } } } } },
     relationLoadStrategy: "join",
   });
   const rows: Prisma.NotificationCreateManyInput[] = [];
@@ -66,7 +83,11 @@ export async function deliver(notices: Notice[]) {
     for (const n of notices) {
       if (u.id === n.actorId || u.id === n.skip) continue;
       // Someone the event names gets their own message ("Lead assigned to you"), even when they are an admin too.
-      const say = n.people?.find((p) => p.id === u.id)?.say ?? (permissions.has("users") ? n.admins : undefined) ?? n.everyone;
+      const say =
+        n.people?.find((p) => p.id === u.id)?.say ??
+        (n.branch && atBranch(u, permissions, n.branch.name) ? n.branch.say : undefined) ??
+        (permissions.has("users") ? n.admins : undefined) ??
+        n.everyone;
       if (!say) continue;
       const { subject } = n;
       rows.push(

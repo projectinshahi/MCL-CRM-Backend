@@ -10,6 +10,10 @@ export const PERMISSIONS = [
   { code: "notifications", label: "Notifications" },
   { code: "calculator", label: "Rate Calculator" },
   { code: "operations", label: "Operations" },
+  // Operations → Internal Transfers: see the page; dispatch from one's branch; accept / reject at one's branch
+  { code: "transfers", label: "Internal Transfers" },
+  { code: "transfers_create", label: "Create Transfers" },
+  { code: "transfers_accept", label: "Accept Transfers" },
   { code: "modules", label: "Modules" },
   { code: "settings", label: "Settings" },
   { code: "all_records", label: "All Records" },

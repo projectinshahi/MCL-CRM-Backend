@@ -1,5 +1,6 @@
 import type { Request, RequestHandler } from "express";
 import { sha256 } from "../lib/crypto.ts";
+import type { BranchAccess } from "../generated/prisma/enums.ts";
 import { AppError } from "../lib/errors.ts";
 import type { PermissionCode } from "../lib/permissions.ts";
 import { prisma } from "../lib/prisma.ts";
@@ -8,7 +9,8 @@ export const SESSION_COOKIE = "mcl_session";
 
 export type AuthContext = {
   sessionId: string;
-  user: { id: string; name: string; email: string; phone: string | null; role: { id: string; name: string } };
+  // branch: internal transfers (the branch they dispatch from and receive at; "all": both; null: neither)
+  user: { id: string; name: string; email: string; phone: string | null; role: { id: string; name: string }; branch: BranchAccess | null };
   permissions: Set<string>;
 };
 
@@ -43,7 +45,7 @@ export const loadSession: RequestHandler = async (req, _res, next) => {
       const { user } = session;
       req.auth = {
         sessionId: session.id,
-        user: { id: user.id, name: user.name, email: user.email, phone: user.phone, role: { id: user.role.id, name: user.role.name } },
+        user: { id: user.id, name: user.name, email: user.email, phone: user.phone, role: { id: user.role.id, name: user.role.name }, branch: user.branch },
         permissions: new Set(user.role.permissions.map((p) => p.permissionCode)),
       };
     }

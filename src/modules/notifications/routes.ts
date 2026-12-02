@@ -37,6 +37,7 @@ type Row = {
   fu_lead_deleted: boolean | null;
   user_name: string | null;
   role_name: string | null;
+  transfer_code: string | null;
 };
 
 /** The record a notification is about, as it is now; null when it no longer exists (or the row names none). */
@@ -54,6 +55,8 @@ function recordNow(n: Row) {
       return n.user_name === null ? null : { kind: "user" as const, label: n.user_name, holderId: null, gone: false };
     case "role":
       return n.role_name === null ? null : { kind: "role" as const, label: n.role_name, holderId: null, gone: false };
+    case "transfer":
+      return n.transfer_code === null ? null : { kind: "transfer" as const, label: n.transfer_code, holderId: null, gone: false };
     default:
       return null;
   }
@@ -80,7 +83,7 @@ notificationsRouter.get("/notifications", requirePermission("notifications"), as
          c.name AS customer_name, c.assigned_user_id::text AS customer_assignee, c.deleted_at IS NOT NULL AS customer_deleted,
          f.id IS NOT NULL AS fu_found, f.assigned_user_id::text AS fu_assignee,
          fl.title AS fu_lead_title, fl.company_name AS fu_company, fl.contact_name AS fu_contact, fl.deleted_at IS NOT NULL AS fu_lead_deleted,
-         u.name AS user_name, r.name AS role_name
+         u.name AS user_name, r.name AS role_name, t.code AS transfer_code
        FROM p
        LEFT JOIN leads l ON l.id = ${id("lead")}
        LEFT JOIN customers c ON c.id = ${id("customer")}
@@ -88,6 +91,7 @@ notificationsRouter.get("/notifications", requirePermission("notifications"), as
        LEFT JOIN leads fl ON fl.id = f.lead_id
        LEFT JOIN users u ON u.id = ${id("user")}
        LEFT JOIN roles r ON r.id = ${id("role")}
+       LEFT JOIN transfers t ON t.id = ${id("transfer")}
        ORDER BY p.created_at DESC, p.id ASC`,
     prisma.notification.count({ where }),
     prisma.notification.count({ where: { ...where, readAt: null } }),

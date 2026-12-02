@@ -45,6 +45,7 @@ export const toMe = (u: AuthContext["user"], permissions: Iterable<string>) => (
   phone: u.phone,
   initials: initials(u.name),
   role: u.role,
+  branch: u.branch,
   permissions: [...permissions].sort(),
 });
 
@@ -88,7 +89,7 @@ authRouter.post("/auth/login", loginLimiter, loginAccountLimiter, async (req, re
   res.cookie(SESSION_COOKIE, token, cookieOptions(body.remember ? ttl : undefined));
   res.json({
     user: toMe(
-      { id: user.id, name: user.name, email: user.email, phone: user.phone, role: { id: user.role.id, name: user.role.name } },
+      { id: user.id, name: user.name, email: user.email, phone: user.phone, role: { id: user.role.id, name: user.role.name }, branch: user.branch },
       user.role.permissions.map((p) => p.permissionCode),
     ),
   });
