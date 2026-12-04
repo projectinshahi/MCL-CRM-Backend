@@ -7,8 +7,9 @@ import { CustomerType, DimensionUnit } from "../../generated/prisma/enums.ts";
 import { COUNTRIES } from "../../lib/countries.ts";
 import { AppError, invalid, isUniqueViolation, notFound } from "../../lib/errors.ts";
 import { checkFile, type FileKind } from "../../lib/files.ts";
-import { addDays, todayIST, toMoney } from "../../lib/format.ts";
-import { inBatches, sendCsv } from "../../lib/csv.ts";
+import { addDays, toMoney } from "../../lib/format.ts";
+import { inBatches } from "../../lib/csv.ts";
+import { addSheet, DATE_TIME_FORMAT, indiaTimeCell, sendXlsx, type XlsxColumn } from "../../lib/excel.ts";
 import { audit } from "../../lib/audit.ts";
 import { blankToNull, dateOnlyStr, email, idParam, listOf, money, optText, pageQuery, paged, phone, searchQ, text, weightKg } from "../../lib/http.ts";
 import { notify, type Notice } from "../../lib/notify.ts";
@@ -342,19 +343,31 @@ leadsRouter.get("/leads", requirePermission("leads"), async (req, res) => {
 leadsRouter.get("/leads/export", requirePermission("leads"), async (req, res) => {
   const q = listFilters.extend({ sort: z.enum(Object.keys(SORTS) as [keyof typeof SORTS]).default("newest") }).parse(req.query);
   const where = filterWhere(req, q);
-  const header = ["Title", "Stage", "Priority", "Expected value (INR)", "Rate (INR)", "Payment", "Source", "Owner", "Contact name", "Contact phone", "Contact email", "Company", "Customer type", "Destination", "Service", "Quantity", "Dimensions", "District", "Customer ID", "Created"];
-  const rows = await sendCsv(
-    res,
-    "leads",
-    header,
-    inBatches((page) => prisma.lead.findMany({ where, include: leadInclude, orderBy: [SORTS[q.sort], { id: "asc" }], ...page })),
-    (l) => [
-      l.title, l.status.name, l.priority, l.expectedValue?.toFixed(2), l.rate?.toFixed(2), l.paymentStatus, l.source?.name, l.owner?.name, l.contactName, l.contactPhone, l.contactEmail, l.companyName,
-      l.customerType && CUSTOMER_TYPE_LABELS[l.customerType], l.shipmentDestinationCountry, l.service?.name, l.quantity,
-      l.dimensionUnit && `${Number(l.dimensionLength)} × ${Number(l.dimensionWidth)} × ${Number(l.dimensionHeight)} ${UNIT_LABELS[l.dimensionUnit]}`,
-      l.district, l.customer?.code, todayIST(l.createdAt),
-    ],
-  );
+  // An Excel workbook (owner's choice, 4 Dec 2026): amounts and quantities are numbers, and the last column is each
+  // lead's own creation moment (created_at: set once, never changed by an edit) as a real date-time in India time.
+  const columns: XlsxColumn[] = [
+    { header: "Title", width: 32 }, { header: "Stage" }, { header: "Priority" }, { header: "Expected value (INR)", numFmt: "0.00" }, { header: "Rate (INR)", numFmt: "0.00" },
+    { header: "Payment" }, { header: "Source" }, { header: "Owner" }, { header: "Contact name" }, { header: "Contact phone", numFmt: "@" }, { header: "Contact email" },
+    { header: "Company" }, { header: "Customer type" }, { header: "Destination" }, { header: "Service" }, { header: "Quantity" }, { header: "Dimensions" },
+    { header: "District" }, { header: "Customer ID" }, { header: "Lead Created Date & Time", width: 26, numFmt: DATE_TIME_FORMAT },
+  ];
+  const amount = (d: Prisma.Decimal | null) => (d == null ? null : Number(d));
+  let rows = 0;
+  await sendXlsx(res, "leads", async (wb) => {
+    const ws = addSheet(wb, "Leads", columns);
+    for await (const batch of inBatches((page) => prisma.lead.findMany({ where, include: leadInclude, orderBy: [SORTS[q.sort], { id: "asc" }], ...page }))) {
+      for (const l of batch) {
+        ws.addRow([
+          l.title, l.status.name, l.priority, amount(l.expectedValue), amount(l.rate), l.paymentStatus, l.source?.name ?? null, l.owner?.name ?? null, l.contactName, l.contactPhone, l.contactEmail, l.companyName,
+          l.customerType && CUSTOMER_TYPE_LABELS[l.customerType], l.shipmentDestinationCountry, l.service?.name ?? null, l.quantity,
+          l.dimensionUnit && `${Number(l.dimensionLength)} × ${Number(l.dimensionWidth)} × ${Number(l.dimensionHeight)} ${UNIT_LABELS[l.dimensionUnit]}`,
+          l.district, l.customer?.code ?? null, indiaTimeCell(l.createdAt),
+        ]).commit();
+        rows++;
+      }
+    }
+    ws.commit();
+  });
   // Who took a copy of which records (filter names only, never the search text).
   await audit(prisma, { actorId: me(req).id, action: "leads_exported", entityType: "lead", after: { rows, filters: Object.keys(q).filter((k) => q[k as keyof typeof q] && k !== "sort") }, ip: req.ip });
 });

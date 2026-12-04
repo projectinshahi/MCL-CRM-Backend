@@ -3,7 +3,7 @@ import type { RequestHandler, Response } from "express";
 import ExcelJS from "exceljs";
 import multer from "multer";
 import { AppError } from "./errors.ts";
-import { todayIST } from "./format.ts";
+import { attachmentHeader, stampedName } from "./filename.ts";
 import { logger } from "./logger.ts";
 
 // Excel workbooks in and out (ExcelJS, .xlsx only). Reading streams the file: rows reach the caller one at a time, so
@@ -259,16 +259,25 @@ function headerOf(head: { n: number; cells: Cell[] }[], o: ReadSheetOptions, she
 export type XlsxColumn = { header: string; width?: number; numFmt?: string };
 
 /**
- * Streams an .xlsx download named `<name>-<India date>.xlsx` (or exactly `fileName`). `fill` adds sheets and rows;
+ * Streams an .xlsx download named `<name or fileName>_<India date>_<time>.xlsx`, `at` being when it came to be (generated
+ * now, unless the caller passes the time of the record it reports on); the workbook's own Created / Modified say the same. `fill` adds sheets and rows;
  * each row is committed as it is written, so memory stays flat. Strings stay text in Excel (an AWB keeps its
  * leading zeros, and "=…" is never run as a formula: formulas are a separate cell type ExcelJS only writes when asked).
  */
-export async function sendXlsx(res: Response, name: string, fill: (wb: ExcelJS.stream.xlsx.WorkbookWriter) => Promise<void>, fileName?: string) {
-  res.set({ "Content-Type": XLSX_TYPE, "Content-Disposition": `attachment; filename="${fileName ?? `${name}-${todayIST()}.xlsx`}"`, "Cache-Control": "private, no-store" });
-  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: res, useStyles: true, useSharedStrings: false });
+export async function sendXlsx(res: Response, name: string, fill: (wb: ExcelJS.stream.xlsx.WorkbookWriter) => Promise<void>, fileName?: string, at = new Date()) {
+  res.set({ "Content-Type": XLSX_TYPE, "Content-Disposition": attachmentHeader(stampedName(fileName ?? `${name}.xlsx`, at)), "Cache-Control": "private, no-store" });
+  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: res, useStyles: true, useSharedStrings: false, created: at, modified: at, creator: "MCL CRM" } as ConstructorParameters<typeof ExcelJS.stream.xlsx.WorkbookWriter>[0]);
   await fill(wb);
   await wb.commit();
 }
+
+/**
+ * A moment as an Excel date-time cell showing India time. Excel cells have no time zone, so the value written is the
+ * India wall-clock time (UTC+5:30; India has no daylight saving). Sorting and filtering then work as dates.
+ */
+export const indiaTimeCell = (d: Date) => new Date(d.getTime() + 330 * 60_000);
+/** How a date-time cell reads: 04-12-2026 10:35:22 AM */
+export const DATE_TIME_FORMAT = "dd-mm-yyyy hh:mm:ss AM/PM";
 
 /** A sheet with a bold, frozen header row and the given columns (widths, number formats). */
 export function addSheet(wb: ExcelJS.stream.xlsx.WorkbookWriter, name: string, columns: XlsxColumn[]) {

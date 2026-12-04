@@ -2,6 +2,7 @@ import { pipeline, Readable } from "node:stream";
 import type { Request, RequestHandler, Response } from "express";
 import multer from "multer";
 import { AppError, invalid } from "./errors.ts";
+import { attachmentHeader, stampedName } from "./filename.ts";
 import { extForMime, MAX_FILE_BYTES, MAX_FILES, type FileKind } from "./files.ts";
 import { logger } from "./logger.ts";
 import * as storage from "./storage.ts";
@@ -67,16 +68,16 @@ export async function uploadAll(uploads: Upload[]) {
 }
 
 /**
- * Streams a private file to a caller the route has already authorised, under its original name. The signed
- * Cloudinary link (valid for a minute) never leaves the server.
+ * Streams a private file to a caller the route has already authorised, byte for byte, under its original name with its
+ * upload time ("Contract_2026-11-20_14-03-11.pdf", lib/filename.ts). The signed Cloudinary link (valid for a minute)
+ * never leaves the server.
  */
-export async function streamAttachment(res: Response, a: { publicId: string; resourceType: string; mimeType: string; fileName: string }) {
+export async function streamAttachment(res: Response, a: { publicId: string; resourceType: string; mimeType: string; fileName: string; createdAt: Date }) {
   const upstream = await fetch(storage.downloadUrl({ publicId: a.publicId, resourceType: a.resourceType as FileKind["resourceType"], ext: extForMime(a.mimeType) })).catch(() => null);
   if (!upstream?.ok || !upstream.body) throw new AppError(502, "DOWNLOAD_FAILED", "The file couldn't be fetched right now. Please try again.");
-  const ascii = a.fileName.replace(/[^\x20-\x7e]|["\\]/g, "_");
   res.set({
     "Content-Type": a.mimeType,
-    "Content-Disposition": `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(a.fileName)}`,
+    "Content-Disposition": attachmentHeader(stampedName(a.fileName, a.createdAt)),
     "Cache-Control": "private, no-store",
   });
   const length = upstream.headers.get("content-length");

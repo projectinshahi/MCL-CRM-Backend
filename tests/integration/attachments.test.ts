@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { API, hasDb, makeUser, login, prisma, resetDb, signedIn } from "../helpers.ts";
+import { API, hasDb, istStamp, makeUser, login, prisma, resetDb, signedIn } from "../helpers.ts";
 
 // Cloudinary is replaced by an in-memory store so failures can be simulated; everything else (routes, validation,
 // transactions, database) is real. The real upload/download/delete path is exercised separately against Cloudinary.
@@ -175,7 +175,9 @@ describe.skipIf(!hasDb)("lead attachments", () => {
     expect(res.status).toBe(200);
     expect(Buffer.compare(res.body as Buffer, PDF)).toBe(0);
     expect(res.headers["content-type"]).toMatch(/application\/pdf/);
-    expect(res.headers["content-disposition"]).toBe(`attachment; filename="Rate card _ Dubai.pdf"; filename*=UTF-8''${encodeURIComponent("Rate card – Dubai.pdf")}`);
+    // The original name with the time it was uploaded (India time), not the time of the download
+    const stamp = istStamp((await prisma.leadAttachment.findUniqueOrThrow({ where: { id: att.id } })).createdAt);
+    expect(res.headers["content-disposition"]).toBe(`attachment; filename="Rate card _ Dubai_${stamp}.pdf"; filename*=UTF-8''${encodeURIComponent(`Rate card – Dubai_${stamp}.pdf`)}`);
     expect(att.fileName).toBe("Rate card – Dubai.pdf"); // stored as typed, not garbled
     expect(res.headers["cache-control"]).toBe("private, no-store");
     // Another user without "All records" cannot see the lead, so the file does not exist for them.

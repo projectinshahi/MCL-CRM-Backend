@@ -1,7 +1,7 @@
 import ExcelJS from "exceljs";
 import { beforeEach, describe, expect, it } from "vitest";
 import { SHIPMENT_FIELDS } from "../../src/modules/operations/fields.ts";
-import { API, hasDb, prisma, resetDb, signedIn } from "../helpers.ts";
+import { API, hasDb, istStamp, prisma, resetDb, signedIn } from "../helpers.ts";
 
 // The client's columns, in their order (the workbook the import is built for).
 const HEADERS: string[] = SHIPMENT_FIELDS.map((f) => f.header);
@@ -69,9 +69,13 @@ describe.skipIf(!hasDb)("operations: shipment Excel import", () => {
 
   it("gives a template with the client's 20 columns in their order", async () => {
     const { agent } = await signedIn(["operations"]);
+    const before = istStamp(new Date());
     const res = await agent.get(`${API}/operations/template`).buffer(true).parse(binary);
+    const after = istStamp(new Date());
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toContain("spreadsheetml");
+    const [, stamp] = /filename="MCL-shipments-template_(\S+)\.xlsx"/.exec(String(res.headers["content-disposition"])) ?? [];
+    expect(!!stamp && stamp >= before && stamp <= after, String(res.headers["content-disposition"])).toBe(true); // generated now
     expect((await sheetRows(res.body))[0]).toEqual(HEADERS);
   });
 
@@ -257,6 +261,12 @@ describe.skipIf(!hasDb)("operations: shipment Excel import", () => {
     await check(agent, imp);
     const res = await agent.get(`${API}/operations/imports/${imp.id}/report`).buffer(true).parse(binary);
     expect(res.status).toBe(200);
+    // Named, and dated inside, with the time the workbook was uploaded: the report is about that upload
+    const uploadedAt = (await prisma.shipmentImport.findUniqueOrThrow({ where: { id: imp.id } })).createdAt;
+    expect(res.headers["content-disposition"]).toContain(`-error-report_${istStamp(uploadedAt)}.xlsx"`);
+    const props = new ExcelJS.Workbook();
+    await props.xlsx.load(res.body as unknown as ArrayBuffer);
+    expect([props.creator, Math.floor(props.created.getTime() / 1000)]).toEqual(["MCL CRM", Math.floor(uploadedAt.getTime() / 1000)]);
     const [head, row] = await sheetRows(res.body);
     expect(head!.slice(0, 4)).toEqual(["Excel row", "Result", "Problems", "AWB Number"]);
     expect(row!.slice(0, 2)).toEqual([3, "Will not import: needs fixing"]);

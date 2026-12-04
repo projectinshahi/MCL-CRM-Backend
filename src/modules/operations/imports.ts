@@ -582,6 +582,7 @@ importsRouter.get("/operations/imports/:id/report", ops, async (req, res) => {
       ws.commit();
     },
     `${base}-error-report.xlsx`,
+    imp.createdAt, // named after the upload it reports on, not the moment it is downloaded
   );
 });
 

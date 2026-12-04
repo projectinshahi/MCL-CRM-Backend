@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { API, hasDb, prisma, resetDb, signedIn } from "../helpers.ts";
+import { API, hasDb, istStamp, prisma, resetDb, signedIn } from "../helpers.ts";
 
 // Cloudinary is replaced by an in-memory store (as in attachments.test.ts) so failures can be simulated; routes,
 // validation, transactions and the database are real.
@@ -78,7 +78,8 @@ describe.skipIf(!hasDb)("customer files", () => {
 
     const dl = await agent.get(`${API}/customers/${customer.id}/attachments/${ids[0]}`).buffer(true);
     expect(dl.status).toBe(200);
-    expect(dl.headers["content-disposition"]).toContain("filename*=UTF-8''Contract%20%E2%80%93%20signed.pdf");
+    const uploaded = istStamp(rows.find((r) => r.id === ids[0])!.createdAt); // the upload time, in the name
+    expect(dl.headers["content-disposition"]).toContain(`filename*=UTF-8''${encodeURIComponent(`Contract – signed_${uploaded}.pdf`)}`);
     expect(Buffer.from(dl.body).equals(PDF)).toBe(true);
 
     expect((await agent.delete(`${API}/customers/${customer.id}/attachments/${ids[0]}`)).status).toBe(204);

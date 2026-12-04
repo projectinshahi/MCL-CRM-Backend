@@ -1,10 +1,24 @@
+import ExcelJS from "exceljs";
+import type request from "supertest";
 import { beforeEach, describe, expect, it } from "vitest";
 import { API, ALL, hasDb, prisma, resetDb, signedIn, sourceByName, statusByName } from "../helpers.ts";
 
 // The 2026-12 lead fields (customer type B2B/DC/Co-Courier, rate, destination, service, quantity, dimensions), the
 // dashboard reports' filters and breakdowns, and new leads added to an existing customer.
 
-const csvRows = (text: string) => text.replace(/^﻿/, "").trim().split(/\r?\n/).map((line) => line.split(","));
+/** The leads export (an .xlsx workbook) as rows of cell values, header first. */
+async function exportRows(req: request.Test) {
+  const res = await req.buffer(true).parse((r, cb) => {
+    const parts: Buffer[] = [];
+    r.on("data", (c: Buffer) => parts.push(c));
+    r.on("end", () => cb(null, Buffer.concat(parts)));
+  });
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(res.body as unknown as ArrayBuffer);
+  const rows: unknown[][] = [];
+  wb.worksheets[0]!.eachRow((r) => rows.push((r.values as unknown[]).slice(1)));
+  return rows;
+}
 
 describe.skipIf(!hasDb)("lead fields, reports and customers with several leads", () => {
   beforeEach(resetDb);
@@ -99,9 +113,9 @@ describe.skipIf(!hasDb)("lead fields, reports and customers with several leads",
       title: "Full", contact: { name: "H" }, customerType: "b2b", company: { name: "Acme" }, rate: "99.5", serviceId: service.id, quantity: 2,
       dimensions: { length: 10, width: 20, height: 30, unit: "inch" }, shipment: { destinationCountry: "Japan" },
     });
-    const [header, row] = csvRows((await admin.agent.get(`${API}/leads/export`)).text);
+    const [header, row] = await exportRows(admin.agent.get(`${API}/leads/export`));
     const at = (name: string) => row![header!.indexOf(name)];
-    expect([at("Customer type"), at("Rate (INR)"), at("Destination"), at("Service"), at("Quantity"), at("Dimensions")]).toEqual(["B2B", "99.50", "Japan", "Priority", "2", "10 × 20 × 30 in"]);
+    expect([at("Customer type"), at("Rate (INR)"), at("Destination"), at("Service"), at("Quantity"), at("Dimensions")]).toEqual(["B2B", 99.5, "Japan", "Priority", 2, "10 × 20 × 30 in"]);
   });
 
   it("dashboard reports: lead filters by stage group, stage, source (or none) and created days, with a breakdown that matches", async () => {
@@ -127,7 +141,7 @@ describe.skipIf(!hasDb)("lead fields, reports and customers with several leads",
     expect(b.byStage.map((s: { status: { name: string }; count: number; value: number }) => [s.status.name, s.count, s.value])).toEqual([["New", 1, 1000], ["Converted", 1, 2500.5], ["Lost", 1, 0]]);
     expect(b.bySource.map((s: { source: { name: string } | null; count: number }) => [s.source?.name ?? null, s.count])).toEqual([["Meta Ads", 2], [null, 1]]);
     // The export follows the same filters
-    const rows = csvRows((await agent.get(`${API}/leads/export`).query({ stage: "won", sort: "oldest" })).text);
+    const rows = await exportRows(agent.get(`${API}/leads/export`).query({ stage: "won", sort: "oldest" }));
     expect(rows.slice(1).map((r) => r[0])).toEqual(["B", "D"]);
     // Out of scope stays out: someone else's leads aren't counted for a user without "all_records"
     const other = await signedIn(["leads"]);

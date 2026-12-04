@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import type { Response } from "express";
-import { todayIST } from "./format.ts";
+import { attachmentHeader, stampedName } from "./filename.ts";
 
 // Report downloads (Leads, Customers, Follow-ups): every record matching the list's search and filters, within the
 // caller's scope — the same query as the list, never just the page on screen.
@@ -30,14 +30,14 @@ export async function* inBatches<T extends { id: string }>(page: (args: { take: 
 }
 
 /**
- * Streams a CSV download named `<name>-<India date>.csv`: the header, then each batch as it is read (memory stays
+ * Streams a CSV download named `<name>_<India date>_<time>.csv` (the time it was generated, lib/filename.ts): the header, then each batch as it is read (memory stays
  * flat however many rows match; a slow client is waited for). The first batch is read before anything is sent, so
  * most failures still get the API's normal JSON error. Resolves to the number of data rows.
  */
-export async function sendCsv<T>(res: Response, name: string, header: string[], batches: AsyncIterable<T[]>, cells: (row: T) => unknown[]) {
+export async function sendCsv<T>(res: Response, name: string, header: string[], batches: AsyncIterable<T[]>, cells: (row: T) => unknown[], at = new Date()) {
   const it = batches[Symbol.asyncIterator]();
   let next = await it.next();
-  res.set({ "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${name}-${todayIST()}.csv"` });
+  res.set({ "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": attachmentHeader(stampedName(`${name}.csv`, at)) });
   let rows = 0;
   let chunk = `﻿${csvRow(header)}`;
   while (!next.done) {

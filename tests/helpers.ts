@@ -61,3 +61,6 @@ export async function statusByName(name: string) {
 export async function sourceByName(name: string) {
   return prisma.leadSource.findFirstOrThrow({ where: { name } });
 }
+
+/** A download name's time, worked out independently of src/lib/filename.ts: India time, "YYYY-MM-DD_HH-mm-ss". */
+export const istStamp = (d: Date) => d.toLocaleString("sv-SE", { timeZone: "Asia/Kolkata" }).replace(" ", "_").replace(/:/g, "-");
