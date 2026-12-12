@@ -113,6 +113,8 @@ model User {
   rateCardsUpdated  RateCard[]           @relation("RateCardUpdater")
   rateImports       RateImport[]
   weightRules       WeightRule[]
+  quoteBooks        QuoteBook[]
+  quoteSettings     QuoteSettings[]
 
   @@index([roleId])
   @@index([status])
@@ -894,4 +896,37 @@ model RateImportSheet {
 
   @@id([importId, index])
   @@map("rate_import_sheets")
+}
+
+// ---------- FedEx vs Aramex quotes (the client's rate calculator workbook; src/modules/rates/quote) ----------
+
+/// One upload of the client's FedEx vs Aramex rate workbook. The newest prices the quotes; older ones are kept as they
+/// were read, for the record.
+model QuoteBook {
+  id          String   @id @default(uuid()) @db.Uuid
+  fileName    String   @map("file_name")
+  fileSize    Int      @map("file_size")
+  fileHash    String   @map("file_hash")
+  tables      Json // FedEx rate sheets by customer type, zones, regions, Aramex lines and country map (engine.ts Tables)
+  settings    Json // the margins, surcharges, FSC and GST written in the workbook (engine.ts Settings)
+  summary     Json // counts, for the version list
+  createdById String   @map("created_by") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  createdBy User @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([createdAt(sort: Desc)])
+  @@map("quote_books")
+}
+
+/// The margins, surcharges, FSC and GST the quotes use, as managers set them: one row (id 1).
+model QuoteSettings {
+  id          Int      @id @default(1)
+  values      Json // engine.ts Settings: fractions (0.3 = 30 %) and INR
+  updatedById String?  @map("updated_by") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  updatedBy User? @relation(fields: [updatedById], references: [id], onDelete: Restrict)
+
+  @@map("quote_settings")
 }

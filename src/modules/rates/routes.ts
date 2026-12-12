@@ -9,6 +9,7 @@ import { prisma } from "../../lib/prisma.ts";
 import { me, requirePermission } from "../../middleware/auth.ts";
 import { chargeableWeight, freightFor, priceFor, type PriceEntry, type Rule } from "./calc.ts";
 import { rateImportsRouter } from "./imports.ts";
+import { quoteBookRouter } from "./quote/routes.ts";
 import { destKey, zoneKey } from "./parse.ts";
 import { cardDetails, cardView, checkAccount, percent, RATE_TYPE_NAMES, RATE_TYPES, rupees, toCard } from "./shared.ts";
 
@@ -18,7 +19,7 @@ import { cardDetails, cardView, checkAccount, percent, RATE_TYPE_NAMES, RATE_TYP
 export const ratesRouter = Router();
 const admin = requirePermission("settings");
 const calculator = requirePermission("calculator");
-ratesRouter.use(rateImportsRouter);
+ratesRouter.use(rateImportsRouter, quoteBookRouter);
 
 const str = (d: { toString(): string } | null) => (d === null ? null : d.toString());
 const ruleView = (r: { id: string; service: string; useVolumetric: boolean; divisor: number | null; minChargeableKg: Prisma.Decimal | null; steps: Prisma.JsonValue; updatedAt: Date }) => ({

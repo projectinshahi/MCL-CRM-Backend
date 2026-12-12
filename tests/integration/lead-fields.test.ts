@@ -148,6 +148,72 @@ describe.skipIf(!hasDb)("lead fields, reports and customers with several leads",
     expect((await other.agent.get(`${API}/leads/breakdown`)).body.count).toBe(0);
   });
 
+  it("monthly reports: each month's leads (India time, exact boundaries), by stage group, matching the list, pipeline and export", async () => {
+    const { agent, user } = await signedIn(["leads", "all_records"]);
+    const [fresh, won, lost, meta] = await Promise.all([statusByName("New"), statusByName("Converted"), statusByName("Lost"), sourceByName("Meta Ads")]);
+    const make = (title: string, statusId: string, createdAt: string, over: Record<string, unknown> = {}) =>
+      prisma.lead.create({ data: { title, statusId, createdById: user.id, ownerId: user.id, createdAt: new Date(createdAt), ...over } });
+    await make("Dec end", won.id, "2025-12-31T23:59:59.999+05:30", { expectedValue: "500" });
+    await make("Jan start", fresh.id, "2026-01-01T00:00:00+05:30", { expectedValue: "1000", rate: "10", quantity: 2, sourceId: meta.id });
+    await make("Jan won", won.id, "2026-01-15T12:00:00+05:30", { expectedValue: "2500.50", rate: "20", quantity: 3 });
+    await make("Jan end", lost.id, "2026-01-31T23:59:59.999+05:30", { expectedValue: "300" });
+    await make("Feb start", fresh.id, "2026-02-01T00:00:00+05:30", { sourceId: meta.id });
+    await make("Deleted", won.id, "2026-01-10T10:00:00+05:30", { expectedValue: "9999", deletedAt: new Date() });
+    const monthly = async (q: Record<string, unknown>, who = agent) => (await who.get(`${API}/leads/monthly`).query(q)).body;
+
+    const year = (y: number) => ({ from: `${y}-01-01`, to: `${y}-12-31` });
+    const y2026 = await monthly(year(2026));
+    expect(y2026).toMatchObject(year(2026));
+    const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    expect(y2026.months).toHaveLength(today.startsWith("2026-") ? Number(today.slice(5, 7)) : 12); // no months still to come
+    expect(y2026.months[0]).toEqual({ month: "2026-01", from: "2026-01-01", to: "2026-01-31", count: 3, active: 1, won: 1, lost: 1, value: 3800.5, wonValue: 2500.5, rate: 30, quantity: 5 });
+    expect(y2026.months[1]).toMatchObject({ month: "2026-02", from: "2026-02-01", to: "2026-02-28", count: 1, active: 1, value: 0 });
+    expect(y2026.months[2]).toMatchObject({ month: "2026-03", count: 0, active: 0, value: 0, wonValue: 0, rate: 0, quantity: 0 }); // an empty month
+    expect(y2026.total).toMatchObject({ count: 4, active: 2, won: 1, lost: 1, value: 3800.5, wonValue: 2500.5, rate: 30, quantity: 5 });
+    const y2025 = await monthly(year(2025));
+    expect(y2025.months).toHaveLength(12);
+    expect(y2025.months[11]).toMatchObject({ month: "2025-12", to: "2025-12-31", count: 1, won: 1, wonValue: 500 }); // 23:59:59 on 31 Dec stays in December
+    expect((await monthly(year(2100))).months).toEqual([]);
+
+    // A custom range: its first and last months are cut to it (15 Jan – 10 Feb: Jan start, 1 Jan, is left out)
+    const range = { from: "2026-01-15", to: "2026-02-10" };
+    const r = await monthly(range);
+    expect(r.months.map((m: { month: string; from: string; to: string; count: number }) => [m.month, m.from, m.to, m.count])).toEqual([["2026-01", "2026-01-15", "2026-01-31", 2], ["2026-02", "2026-02-01", "2026-02-10", 1]]);
+    expect(r.total).toMatchObject({ count: 3, active: 1, won: 1, lost: 1, value: 2800.5, wonValue: 2500.5, rate: 20, quantity: 3 });
+    expect((await agent.get(`${API}/leads/breakdown`).query(range)).body).toMatchObject({ count: 3, value: 2800.5 }); // the figures above it
+    // Across a new year, one day each side, exact to the last millisecond of 31 Dec
+    const turn = await monthly({ from: "2025-12-31", to: "2026-01-01" });
+    expect(turn.months.map((m: { from: string; to: string; count: number }) => [m.from, m.to, m.count])).toEqual([["2025-12-31", "2025-12-31", 1], ["2026-01-01", "2026-01-01", 1]]);
+    expect((await monthly({ from: "2016-01-01", to: "2025-12-31" })).months).toHaveLength(120); // ten years: the longest range
+
+    // A month's days give the same leads everywhere: the list, its breakdown, the pipeline and the export
+    const jan = { from: "2026-01-01", to: "2026-01-31" };
+    const titles = async (q: Record<string, string>) => (await agent.get(`${API}/leads`).query({ ...q, sort: "oldest" })).body.items.map((l: { title: string }) => l.title);
+    expect(await titles(jan)).toEqual(["Jan start", "Jan won", "Jan end"]);
+    expect((await agent.get(`${API}/leads/breakdown`).query(jan)).body).toMatchObject({ count: 3, value: 3800.5, rate: 30, quantity: 5 });
+    const board = (await agent.get(`${API}/leads/pipeline`).query(jan)).body.columns as { count: number }[];
+    expect(board.reduce((n, c) => n + c.count, 0)).toBe(3);
+    expect((await exportRows(agent.get(`${API}/leads/export`).query({ ...jan, sort: "oldest" }))).slice(1).map((r) => r[0])).toEqual(["Jan start", "Jan won", "Jan end"]);
+
+    // With the other filters and the search, as the list applies them
+    expect((await monthly({ ...year(2026), sourceId: meta.id })).months.slice(0, 2).map((m: { count: number }) => m.count)).toEqual([1, 1]);
+    expect((await monthly({ ...year(2026), q: "jan" })).total.count).toBe(3);
+    expect((await monthly({ ...range, q: "won" })).total.count).toBe(1);
+    expect(await titles({ ...jan, q: "won" })).toEqual(["Jan won"]);
+
+    // Bad input is refused; other people's leads and no Leads access stay out
+    const refused = async (q: Record<string, string>) => (await agent.get(`${API}/leads/monthly`).query(q)).status;
+    expect(await refused({})).toBe(422);
+    expect(await refused({ from: "2026-01-01" })).toBe(422); // no end date
+    expect(await refused({ from: "2026-02-01", to: "2026-01-31" })).toBe(422); // ends before it starts
+    expect(await refused({ from: "2015-12-31", to: "2025-12-31" })).toBe(422); // 121 months
+    expect(await refused({ from: "2026-02-30", to: "2026-03-01" })).toBe(422);
+    expect((await agent.get(`${API}/leads`).query({ from: "2026-13-01" })).status).toBe(422);
+    const other = await signedIn(["leads"]);
+    expect((await monthly(year(2026), other.agent)).total.count).toBe(0);
+    expect((await (await signedIn(["customers"])).agent.get(`${API}/leads/monthly`).query(year(2026))).status).toBe(403);
+  });
+
   it("dashboard reports: follow-ups due today, and customers by type, with breakdowns", async () => {
     const { agent, user } = await signedIn(ALL);
     const lead = (await agent.post(`${API}/leads`).send({ title: "Fu", contact: { name: "I" }, customerType: "dc" })).body;

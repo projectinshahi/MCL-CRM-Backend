@@ -7,7 +7,7 @@ import { CustomerType, DimensionUnit } from "../../generated/prisma/enums.ts";
 import { COUNTRIES } from "../../lib/countries.ts";
 import { AppError, invalid, isUniqueViolation, notFound } from "../../lib/errors.ts";
 import { checkFile, type FileKind } from "../../lib/files.ts";
-import { addDays, toMoney } from "../../lib/format.ts";
+import { addDays, todayIST, toMoney } from "../../lib/format.ts";
 import { inBatches } from "../../lib/csv.ts";
 import { addSheet, DATE_TIME_FORMAT, indiaTimeCell, sendXlsx, type XlsxColumn } from "../../lib/excel.ts";
 import { audit } from "../../lib/audit.ts";
@@ -381,7 +381,7 @@ leadsRouter.get("/leads/breakdown", requirePermission("leads"), async (req, res)
   const [statuses, sources, byStatus, bySource] = await Promise.all([
     prisma.leadStatus.findMany({ orderBy: { sortOrder: "asc" }, select: leadInclude.status.select }),
     prisma.leadSource.findMany({ select: { id: true, name: true } }),
-    prisma.lead.groupBy({ by: ["statusId"], where, _count: { _all: true }, _sum: { expectedValue: true, rate: true } }),
+    prisma.lead.groupBy({ by: ["statusId"], where, _count: { _all: true }, _sum: { expectedValue: true, rate: true, quantity: true } }),
     prisma.lead.groupBy({ by: ["sourceId"], where, _count: { _all: true }, _sum: { expectedValue: true } }),
   ]);
   const zero = new Prisma.Decimal(0);
@@ -390,6 +390,7 @@ leadsRouter.get("/leads/breakdown", requirePermission("leads"), async (req, res)
     count: byStatus.reduce((n, g) => n + g._count._all, 0),
     value: total("expectedValue"),
     rate: total("rate"),
+    quantity: byStatus.reduce((n, g) => n + (g._sum.quantity ?? 0), 0),
     byStage: statuses.flatMap((status) => {
       const g = byStatus.find((x) => x.statusId === status.id);
       return g ? [{ status, count: g._count._all, value: toMoney(g._sum.expectedValue ?? zero) }] : [];
@@ -398,6 +399,66 @@ leadsRouter.get("/leads/breakdown", requirePermission("leads"), async (req, res)
       .map((g) => ({ source: sources.find((x) => x.id === g.sourceId) ?? null, count: g._count._all, value: toMoney(g._sum.expectedValue ?? zero) }))
       .sort((a, b) => b.count - a.count),
   });
+});
+
+const MAX_MONTHS = 120; // one grouped query per month: a range of up to ten years
+const monthsIn = (from: string, to: string) => (Number(to.slice(0, 4)) - Number(from.slice(0, 4))) * 12 + Number(to.slice(5, 7)) - Number(from.slice(5, 7)) + 1;
+
+/**
+ * Leads → Monthly Reports: each month from `from` to `to` (India days, both included: a whole year, or a custom
+ * range whose first and last months are cut to it, 15 Oct – 20 Nov → 15–31 Oct and 1–20 Nov), up to the current
+ * month, the leads created in it, by the group of their current stage (converted = a won stage, lost = a lost stage,
+ * active = neither, as the dashboard counts), with their expected value, the expected value of the converted ones,
+ * and their rate and quantity totals. A month is the list's own from/to filter, with its other filters and record
+ * scope, so its figures are exactly the leads the table, the pipeline and the export show for it. The database
+ * counts (one grouped query per month).
+ */
+leadsRouter.get("/leads/monthly", requirePermission("leads"), async (req, res) => {
+  const q = listFilters
+    .extend({ from: dateOnlyStr, to: dateOnlyStr })
+    .refine((f) => f.from <= f.to, { path: ["to"], message: "The end date is before the start date" })
+    .refine((f) => monthsIn(f.from, f.to) <= MAX_MONTHS, { path: ["to"], message: `Pick a range of up to ${MAX_MONTHS} months` })
+    .parse(req.query);
+  const thisMonth = todayIST().slice(0, 7);
+  const months: { month: string; from: string; to: string }[] = [];
+  for (let start = `${q.from.slice(0, 7)}-01`; start <= q.to && start.slice(0, 7) <= thisMonth; ) {
+    const [y, m] = [Number(start.slice(0, 4)), Number(start.slice(5, 7))];
+    const next = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, "0")}-01`;
+    const end = addDays(next, -1);
+    months.push({ month: start.slice(0, 7), from: start < q.from ? q.from : start, to: end > q.to ? q.to : end });
+    start = next;
+  }
+  const [statuses, groups] = await Promise.all([
+    prisma.leadStatus.findMany({ select: { id: true, isWon: true, isLost: true } }),
+    Promise.all(
+      months.map((m) =>
+        prisma.lead.groupBy({ by: ["statusId"], where: filterWhere(req, { ...q, from: m.from, to: m.to }), _count: { _all: true }, _sum: { expectedValue: true, rate: true, quantity: true } }),
+      ),
+    ),
+  ]);
+  const zero = new Prisma.Decimal(0);
+  const empty = () => ({ count: 0, active: 0, won: 0, lost: 0, value: zero, wonValue: zero, rate: zero, quantity: 0 });
+  const shown = (s: ReturnType<typeof empty>) => ({ ...s, value: toMoney(s.value)!, wonValue: toMoney(s.wonValue)!, rate: toMoney(s.rate)! });
+  const total = empty();
+  const rows = months.map((m, i) => {
+    const sum = empty();
+    for (const g of groups[i]!) {
+      const status = statuses.find((s) => s.id === g.statusId);
+      const n = g._count._all;
+      const value = g._sum.expectedValue ?? zero;
+      for (const s of [sum, total]) {
+        s.count += n;
+        s.value = s.value.plus(value);
+        s.rate = s.rate.plus(g._sum.rate ?? zero);
+        s.quantity += g._sum.quantity ?? 0;
+        if (status?.isWon) (s.won += n), (s.wonValue = s.wonValue.plus(value));
+        else if (status?.isLost) s.lost += n;
+        else s.active += n;
+      }
+    }
+    return { ...m, ...shown(sum) };
+  });
+  res.json({ from: q.from, to: q.to, months: rows, total: shown(total) });
 });
 
 leadsRouter.get("/leads/pipeline", requirePermission("leads"), async (req, res) => {
