@@ -88,8 +88,8 @@ describe.skipIf(!hasDb)("courier rate management", () => {
   it("keeps each courier's ESS (₹), FSC (%) and GST (%) per rate type, checked and audited", async () => {
     const { agent, fedex, dtdc } = await setup();
     expect((await agent.get(`${API}/couriers`)).body.map((c: { name: string; pricing: unknown }) => [c.name, c.pricing])).toEqual([
-      ["DTDC", [{ rateType: "b2b", ess: "0", fscPercent: "0", gstPercent: "18" }]],
-      ["FedEx", [{ rateType: "b2b", ess: "150", fscPercent: "29", gstPercent: "18" }]],
+      ["DTDC", [{ rateType: "b2b", marginPercent: "0", ess: "0", fscPercent: "0", gstPercent: "18" }]],
+      ["FedEx", [{ rateType: "b2b", marginPercent: "0", ess: "150", fscPercent: "29", gstPercent: "18" }]],
     ]);
     for (const pricing of [
       [{ rateType: "dc", ess: "10.555", fscPercent: "1", gstPercent: "18" }], // paise at most
@@ -98,11 +98,12 @@ describe.skipIf(!hasDb)("courier rate management", () => {
       [{ rateType: "b2b", ess: "1", fscPercent: "1", gstPercent: "1" }, { rateType: "b2b", ess: "2", fscPercent: "2", gstPercent: "2" }],
       [{ rateType: "express", ess: "1", fscPercent: "1", gstPercent: "1" }],
       [{ rateType: "dc", ess: "1", fscPercent: "1" }],
+      [{ rateType: "dc", marginPercent: "101", ess: "1", fscPercent: "1", gstPercent: "1" }],
     ])
       expect((await agent.patch(`${API}/couriers/${fedex.id}`).send({ pricing })).status, JSON.stringify(pricing)).toBe(422);
     // The set sent replaces the last: B2B changed, DC added, Co-Courier still not set
     const saved = await agent.patch(`${API}/couriers/${fedex.id}`).send({ pricing: [{ rateType: "dc", ess: "40.5", fscPercent: "12.25", gstPercent: "18" }, { rateType: "b2b", ess: "100", fscPercent: "25", gstPercent: "18" }] });
-    expect(saved.body.pricing).toEqual([{ rateType: "b2b", ess: "100", fscPercent: "25", gstPercent: "18" }, { rateType: "dc", ess: "40.5", fscPercent: "12.25", gstPercent: "18" }]);
+    expect(saved.body.pricing).toEqual([{ rateType: "b2b", marginPercent: "0", ess: "100", fscPercent: "25", gstPercent: "18" }, { rateType: "dc", marginPercent: "0", ess: "40.5", fscPercent: "12.25", gstPercent: "18" }]);
     // A rename alone leaves the pricing; an empty set removes it
     await agent.patch(`${API}/couriers/${fedex.id}`).send({ name: "FedEx India" });
     expect((await agent.get(`${API}/couriers`)).body.find((c: { id: string }) => c.id === fedex.id).pricing).toHaveLength(2);
@@ -126,9 +127,9 @@ describe.skipIf(!hasDb)("courier rate management", () => {
     expect(unset).toMatchObject({ quotes: [], message: "No rate configured for this account, destination and weight." });
     expect(unset.unmatched).toEqual([{ card: "FedEx DC", courier: "FedEx", reason: "ESS, FSC and GST for DC rates aren't set for FedEx (Settings → Courier Rate Management → Couriers)." }]);
     await agent.patch(`${API}/couriers/${fedex.id}`).send({ pricing: [{ rateType: "b2b", ess: "150", fscPercent: "29", gstPercent: "18" }, { rateType: "dc", ess: "50", fscPercent: "10", gstPercent: "5" }] });
-    // 1400.25 + 50 + 140.025 = 1590.275 → 1590.28; GST 5% = 79.514 → 79.51
+    // 1400.25 + 50 + FSC 10% of 1450.25 = 1595.275 → 1595.28; GST 5% = 79.764 → 79.76
     const dc = (await quote(agent, { rateType: "dc", destination: "Germany", weightKg: "1" })).body.quotes;
-    expect(dc.map((q: { card: { name: string }; rateType: string; price: string; gst: string; total: string }) => [q.card.name, q.rateType, q.price, q.gst, q.total])).toEqual([["FedEx DC", "dc", "1590.28", "79.51", "1669.79"]]);
+    expect(dc.map((q: { card: { name: string }; rateType: string; price: string; gst: string; total: string }) => [q.card.name, q.rateType, q.price, q.gst, q.total])).toEqual([["FedEx DC", "dc", "1595.28", "79.76", "1675.04"]]);
     expect((await quote(agent, { destination: "Germany", weightKg: "1" })).body.quotes.map((q: { card: { name: string } }) => q.card.name)).toEqual(["FedEx B2B"]);
 
     // A card's rate type is changed on the card; the calculator needs a rate type
@@ -136,6 +137,50 @@ describe.skipIf(!hasDb)("courier rate management", () => {
     expect((await quote(agent, { destination: "Germany", weightKg: "1" })).body.quotes).toEqual([]);
     expect((await agent.patch(`${API}/rate-cards/${b2b.id}`).send({ rateType: "retail" })).status).toBe(422);
     expect((await agent.post(`${API}/calculator/quote`).send({ destination: "Germany", weightKg: "1", contents: "non_document" })).body.error.fields).toHaveProperty("rateType");
+  });
+
+  it("adds the courier's margin and its surcharge by destination (international rates), then FSC on all of it", async () => {
+    const { agent, fedex } = await setup();
+    const europe = { name: "Europe", countries: ["Germany", "France"], perKg: "93", minCharge: "61" };
+    const rest = { name: "Rest of World", countries: [], perKg: "73", minCharge: "61" };
+    // Checked: a country in two regions, two regions for every other country, a country not on the list, a name twice, a negative rate
+    for (const surcharges of [[europe, { ...rest, countries: ["germany"] }], [rest, { ...rest, name: "Others" }], [{ ...europe, countries: ["Germania"] }], [europe, { ...europe, name: "europe", countries: ["Spain"] }], [{ ...europe, perKg: "-1" }]])
+      expect((await agent.patch(`${API}/couriers/${fedex.id}`).send({ surcharges })).status, JSON.stringify(surcharges)).toBe(422);
+    expect((await agent.patch(`${API}/couriers/${fedex.id}`).send({ surcharges: [europe, { ...rest, countries: ["Germany"] }] })).body.error.fields).toEqual({ "surcharges.1.countries": "Germany is already in “Europe”." });
+
+    const saved = await agent.patch(`${API}/couriers/${fedex.id}`).send({ pricing: [{ rateType: "b2b", marginPercent: "10", ess: "0", fscPercent: "59", gstPercent: "18" }], surcharges: [europe, rest] });
+    expect(saved.body).toMatchObject({ pricing: [{ rateType: "b2b", marginPercent: "10", ess: "0", fscPercent: "59", gstPercent: "18" }], surcharges: [europe, rest] });
+    expect((await agent.get(`${API}/couriers`)).body.find((c: { id: string }) => c.id === fedex.id).surcharges).toEqual([europe, rest]);
+    expect((await prisma.courierSurcharge.findMany({ orderBy: { position: "asc" } })).map((s) => s.countries)).toEqual([["DE", "FR"], []]); // kept as ISO codes
+    const log = await prisma.auditLog.findFirstOrThrow({ where: { action: "courier_updated", entityId: fedex.id }, orderBy: { id: "desc" } });
+    expect(log.after).toMatchObject({ surcharges: [{ name: "Europe" }, { name: "Rest of World" }] });
+    const aramex = (await agent.post(`${API}/couriers`).send({ name: "Aramex", surcharges: [{ name: "USA", countries: ["United States"], perKg: "340" }] })).body;
+    expect(aramex.surcharges).toEqual([{ name: "USA", countries: ["United States"], perKg: "340", minCharge: "0" }]);
+
+    await importFedex(agent, fedex.id);
+    // Germany, 0.5 kg: 1200 + 10% = 1320; DS max(61, 46.5) = 61; FSC 59% of 1381 = 814.79; 2195.79 + GST 395.2422
+    const de = (await quote(agent, { destination: "Germany", weightKg: "0.5" })).body.quotes[0];
+    expect(de).toMatchObject({ surchargeRegion: "Europe", price: "2195.79", gst: "395.24", total: "2591.03" });
+    expect(de).not.toHaveProperty("surcharge");
+    expect(JSON.stringify(de)).not.toContain("814.79");
+    // Germany, 2 kg: 1800 → 1980; DS 93 × 2 = 186; × 1.59 = 3443.94; GST 619.9092
+    expect((await quote(agent, { destination: "Germany", weightKg: "2" })).body.quotes[0]).toMatchObject({ price: "3443.94", gst: "619.91", total: "4063.85" });
+    // Japan (zone B), 1 kg: 1500 → 1650; Rest of World 73; × 1.59 = 2739.57; GST 493.1226
+    expect((await quote(agent, { destination: "Japan", weightKg: "1" })).body.quotes[0]).toMatchObject({ surchargeRegion: "Rest of World", price: "2739.57", gst: "493.12", total: "3232.69" });
+    // No region for every other country: Japan isn't priced, and says why
+    await agent.patch(`${API}/couriers/${fedex.id}`).send({ surcharges: [europe] });
+    expect((await quote(agent, { destination: "Japan", weightKg: "1" })).body.unmatched).toEqual([{ card: "FedEx IP Package", courier: "FedEx", reason: "None of FedEx's surcharge regions covers Japan (Settings → Courier Rate Management → Couriers)." }]);
+
+    // A destination that isn't a country: not priced on an international card (never given another region's surcharge);
+    // a domestic card has no surcharge by destination
+    const dom = (await upload(agent, await domesticWorkbook())).body;
+    const metro = (await agent.post(`${API}/rate-imports/${dom.id}/save`).send({ table: dom.sheets[0].tables[0], zones: null, details: { courierId: fedex.id, name: "FedEx Metro", scope: "international", service: "Metro", effectiveFrom: "2026-11-01" } })).body;
+    const unknown = (await quote(agent, { destination: "Metro", weightKg: "0.5" })).body;
+    expect(unknown.quotes).toEqual([]);
+    expect(unknown.unmatched).toContainEqual({ card: "FedEx Metro", courier: "FedEx", reason: "Can't tell which country “Metro” is, so FedEx's surcharge by destination can't be worked out." });
+    await agent.patch(`${API}/rate-cards/${metro.id}`).send({ scope: "domestic" });
+    // 80 + 10% = 88; × 1.59 = 139.92; GST 25.1856
+    expect((await quote(agent, { destination: "Metro", weightKg: "0.5" })).body.quotes[0]).toMatchObject({ card: { name: "FedEx Metro" }, surchargeRegion: null, price: "139.92", gst: "25.19", total: "165.11" });
   });
 
   it("doesn't price a card in another currency (ESS is in ₹)", async () => {
@@ -193,19 +238,20 @@ describe.skipIf(!hasDb)("courier rate management", () => {
     expect(one.quotes[0]).toMatchObject({
       courier: { name: "FedEx" }, zone: "Zone A", zoneFound: expect.stringContaining("Germany is in zone A"),
       weight: { actualKg: "0.8", chargeableKg: "1" },
-      // Base 1400.25 (cell B11) + ESS 150 + FSC 29% (406.0725) = 1956.3225; GST 18% of 1956.32 = 352.1376
-      price: "1956.32",
+      // Base 1400.25 (cell B11) + ESS 150 + FSC 29% of both (449.5725) = 1999.8225; GST 18% of 1999.82 = 359.9676
+      price: "1999.82",
       gstPercent: "18",
-      gst: "352.14",
-      total: "2308.46",
+      gst: "359.97",
+      total: "2359.79",
+      surchargeRegion: null, // FedEx has no surcharge by destination here
     });
     // Only the price, GST and total: never the base, ESS or FSC
     const sent = JSON.stringify(one);
-    for (const hidden of ["1400.25", "406.07", '"freight"', '"lines"', '"ess"', '"fscPercent"']) expect(sent).not.toContain(hidden);
+    for (const hidden of ["1400.25", "449.57", '"freight"', '"lines"', '"ess"', '"fscPercent"']) expect(sent).not.toContain(hidden);
     // Dimensional weight: 40 × 30 × 20 / 5000 = 4.8 kg → 5 kg is above the card's flat slabs it has (up to 20 at 9000)
-    expect((await quote(agent, { destination: "Germany", weightKg: "1", dimensions: { lengthCm: 40, widthCm: 30, heightCm: 20 } })).body.quotes[0]).toMatchObject({ weight: { volumetricKg: "4.8", chargeableKg: "5" }, price: "11760.00" }); // 9000 + 150 + 2610
-    // A per-kg band: 20.4 kg → 21 kg × 450.5 = 9460.5; + 150 + 2743.545
-    expect((await quote(agent, { destination: "France", weightKg: "20.4" })).body.quotes[0]).toMatchObject({ weight: { chargeableKg: "21" }, price: "12354.05" });
+    expect((await quote(agent, { destination: "Germany", weightKg: "1", dimensions: { lengthCm: 40, widthCm: 30, heightCm: 20 } })).body.quotes[0]).toMatchObject({ weight: { volumetricKg: "4.8", chargeableKg: "5" }, price: "11803.50" }); // (9000 + 150) × 1.29
+    // A per-kg band: 20.4 kg → 21 kg × 450.5 = 9460.5; (+ 150) × 1.29 = 12397.545
+    expect((await quote(agent, { destination: "France", weightKg: "20.4" })).body.quotes[0]).toMatchObject({ weight: { chargeableKg: "21" }, price: "12397.55" });
     // No price is made up: above the card, a zone with "-", a destination not on it
     for (const [destination, weightKg] of [["Germany", "71"], ["Japan", "50"], ["Mars", "1"]]) {
       const r = (await quote(agent, { destination, weightKg })).body;
@@ -222,7 +268,7 @@ describe.skipIf(!hasDb)("courier rate management", () => {
     const general = (await quote(agent, { destination: "Germany", weightKg: "0.5" })).body.quotes;
     expect(general.map((q: { card: { name: string } }) => q.card.name)).toEqual(["General"]);
     const account = (await quote(agent, { destination: "Germany", weightKg: "0.5", courierId: fedex.id, accountId: acc.id })).body.quotes;
-    expect(account.map((q: { card: { name: string }; total: string }) => [q.card.name, q.total])).toEqual([["ACC-001 rates", "2003.64"]]); // 1200 + 150 + 348, + 18%
+    expect(account.map((q: { card: { name: string }; total: string }) => [q.card.name, q.total])).toEqual([["ACC-001 rates", "2054.97"]]); // (1200 + 150) × 1.29 = 1741.50, + 18%
     // An account without rates of its own gets none: no falling back to the general card
     const other = (await agent.post(`${API}/couriers/${fedex.id}/accounts`).send({ name: "ACC-002" })).body;
     expect((await quote(agent, { destination: "Germany", weightKg: "0.5", accountId: other.id })).body.message).toBe("No rate configured for this account, destination and weight.");
@@ -250,7 +296,7 @@ describe.skipIf(!hasDb)("courier rate management", () => {
     // The courier's ESS, FSC and GST are edited on the courier; the card's prices aren't
     await agent.patch(`${API}/couriers/${dtdc.id}`).send({ pricing: [{ rateType: "b2b", ess: "20", fscPercent: "10", gstPercent: "18" }] });
     const again = (await quote(agent, { destination: "Metro", weightKg: "1.6" })).body.quotes[0];
-    expect(again).toMatchObject({ price: "289.50", gst: "52.11", total: "341.61" }); // 245 + 20 + 24.5
+    expect(again).toMatchObject({ price: "291.50", gst: "52.47", total: "343.97" }); // (245 + 20) × 1.1
   });
 
   it("edits and deletes: a card moves to another courier; a card, an account or a courier is deleted with only what is its own", async () => {

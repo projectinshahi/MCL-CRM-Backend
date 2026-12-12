@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { chargeableWeight, freightFor, priceFor, type PriceEntry } from "../../src/modules/rates/calc.ts";
+import { COUNTRIES, countryCode } from "../../src/lib/countries.ts";
+import { chargeableWeight, freightFor, priceFor, surchargeFor, type PriceEntry } from "../../src/modules/rates/calc.ts";
 import { destKey, detectZoneList, readPrice, readTable, readWeightLabel, readZones, suggestTables, zoneKey } from "../../src/modules/rates/parse.ts";
 import type { Cell } from "../../src/lib/excel.ts";
 
@@ -144,11 +145,61 @@ describe("pricing a shipment", () => {
     expect(freightFor(canada, "0.90718474")).toMatchObject({ amount: "4005.0296" }); // 2 lb × 2002.5148
   });
 
-  it("prices = base + ESS + FSC (% of the base), then GST on the price, to the paisa; base, ESS and FSC aren't shown", () => {
-    // FSC 753.0981; price 2596.89 + 150 + 753.0981 = 3499.9881; GST 18% of 3499.99 = 629.9982
-    expect(priceFor("2596.89", { ess: "150", fscPercent: "29", gstPercent: "18" })).toEqual({ price: "3499.99", gstPercent: "18", gst: "630.00", total: "4129.99" });
-    expect(priceFor("1555", { ess: "0", fscPercent: "0", gstPercent: "0" })).toEqual({ price: "1555.00", gstPercent: "0", gst: "0.00", total: "1555.00" });
+  const plain = { marginPercent: "0", ess: "0" };
+  it("prices = rate (base + margin) + ESS + surcharge + FSC (% of all three), then GST on the price, to the paisa", () => {
+    // FSC 29% of (2596.89 + 150) = 796.5981; price 3543.4881; GST 18% of 3543.49 = 637.8282
+    expect(priceFor("2596.89", { ...plain, ess: "150", fscPercent: "29", gstPercent: "18" })).toEqual({ price: "3543.49", gstPercent: "18", gst: "637.83", total: "4181.32" });
+    expect(priceFor("1555", { ...plain, fscPercent: "0", gstPercent: "0" })).toEqual({ price: "1555.00", gstPercent: "0", gst: "0.00", total: "1555.00" });
     // A per-lb base keeps its 4 decimals until the price is rounded: 4005.0296 + 400.50296 = 4405.53256
-    expect(priceFor("4005.0296", { ess: "0", fscPercent: "10", gstPercent: "18.5" })).toEqual({ price: "4405.53", gstPercent: "18.5", gst: "815.02", total: "5220.55" });
+    expect(priceFor("4005.0296", { ...plain, fscPercent: "10", gstPercent: "18.5" })).toEqual({ price: "4405.53", gstPercent: "18.5", gst: "815.02", total: "5220.55" });
+    // Margin 12.5% on 1000 = 1125; + ESS 50 + surcharge 61 = 1236; FSC 59% = 729.24; GST 18% of 1965.24 = 353.7432
+    expect(priceFor("1000", { marginPercent: "12.5", ess: "50", fscPercent: "59", gstPercent: "18" }, "61")).toEqual({ price: "1965.24", gstPercent: "18", gst: "353.74", total: "2318.98" });
+  });
+
+  // The client's rules (2026-12-12), as seeded by migration 20261212000000_courier_surcharges
+  const fedex = [
+    { name: "US, MX & Canada", countries: ["CA", "MX", "PR", "US", "VI"], perKg: "120", minCharge: "61" },
+    { name: "Europe", countries: ["DE", "FR", "GB"], perKg: "93", minCharge: "61" },
+    { name: "Israel", countries: ["IL"], perKg: "282", minCharge: "92" },
+    { name: "APAC (excl. AU & NZ)", countries: ["JP", "SG"], perKg: "33", minCharge: "61" },
+    { name: "Rest of World", countries: [], perKg: "73", minCharge: "61" },
+  ];
+  const aramex = [
+    { name: "USA", countries: ["US"], perKg: "340", minCharge: "0" },
+    { name: "UAE, KSA, Oman, Bahrain, Kuwait", countries: ["AE", "BH", "KW", "OM", "SA"], perKg: "100", minCharge: "0" },
+    { name: "Rest of the Countries", countries: [], perKg: "15", minCharge: "0" },
+  ];
+  it("works out the surcharge by destination: ₹ per chargeable kg, at least the region's minimum", () => {
+    expect(surchargeFor(fedex, "US", "4")).toEqual({ region: "US, MX & Canada", amount: "480" });
+    expect(surchargeFor(fedex, "DE", "0.5")).toEqual({ region: "Europe", amount: "61" }); // 46.5 is under the minimum
+    expect(surchargeFor(fedex, "IL", "0.5")).toEqual({ region: "Israel", amount: "141" });
+    expect(surchargeFor(fedex, "IL", "0.3")).toEqual({ region: "Israel", amount: "92" });
+    expect(surchargeFor(fedex, "BR", "2")).toEqual({ region: "Rest of World", amount: "146" });
+    expect(surchargeFor(aramex, "US", "2")).toEqual({ region: "USA", amount: "680" });
+    expect(surchargeFor(aramex, "QA", "3")).toEqual({ region: "Rest of the Countries", amount: "45" }); // Qatar isn't in the client's list
+    expect(surchargeFor(fedex.slice(0, 2), "BR", "2")).toBeNull(); // no region for every other country
+  });
+  it("prices the client's examples: FedEx RATE + DS + FSC 59% + GST, Aramex RATE + ESS + FSC 46% + GST", () => {
+    // FedEx → USA, 4 kg, rate 2000: DS 480; FSC 59% of 2480 = 1463.20; 3943.20 + GST 709.776
+    expect(priceFor("2000", { ...plain, fscPercent: "59", gstPercent: "18" }, surchargeFor(fedex, "US", "4")!.amount)).toEqual({ price: "3943.20", gstPercent: "18", gst: "709.78", total: "4652.98" });
+    // Aramex → USA, 2 kg, rate 1500: ESS 680; FSC 46% of 2180 = 1002.80; 3182.80 + GST 572.904
+    expect(priceFor("1500", { ...plain, fscPercent: "46", gstPercent: "18" }, surchargeFor(aramex, "US", "2")!.amount)).toEqual({ price: "3182.80", gstPercent: "18", gst: "572.90", total: "3755.70" });
+  });
+});
+
+describe("countries as rate cards write them", () => {
+  it("knows every country by its own name, and the names on the client's FedEx and Aramex sheets", () => {
+    for (const [code, name] of COUNTRIES) expect(countryCode(name), name).toBe(code);
+    const sheets: [string, string][] = [
+      ["U.S.A -REST OF COUNTRY", "US"], ["U.S.A.        -        REST OF COUNTRY", "US"], ["U.S. (Western Region)", "US"], ["Puerto Rico - Aguadilla         -", "PR"],
+      ["United Kingdom (G B)", "GB"], ["United Kingdom (Great Britain)", "GB"], ["Hong Kong SAR, China", "HK"], ["Macau SAR, China", "MO"], ["Turkey", "TR"],
+      ["Czech Republic", "CZ"], ["Russian Federation", "RU"], ["Côte D'ivoire (Ivory Coast)", "CI"], ["Congo", "CG"], ["Democratic Republic of the Congo", "CD"],
+      ["St. Kitts and Nevis", "KN"], ["Saint Lucia", "LC"], ["St. Vincent & the Grenadines", "VC"], ["St. Maarten", "SX"], ["Bosnia-Herzegovina", "BA"],
+      ["Phillipines", "PH"], ["Myanmar", "MM"], ["East Timor", "TL"], ["Swaziland", "SZ"], ["Curacao", "CW"], ["UAE", "AE"], ["KSA", "SA"], ["germany", "DE"],
+    ];
+    for (const [name, code] of sheets) expect(countryCode(name), name).toBe(code);
+  });
+  it("never guesses: a place that isn't a country has none", () => {
+    for (const name of ["Metro", "Rest of India", "Mars", "Korea", ""]) expect(countryCode(name), name).toBeNull();
   });
 });

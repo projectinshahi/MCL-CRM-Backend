@@ -1,7 +1,8 @@
 import { Prisma } from "../../generated/prisma/client.ts";
 
 // The price of a shipment from a rate card, in exact decimals: the chargeable weight (the courier's weight rule), the
-// base price for it (the card's slabs), then the courier's ESS, FSC and GST for the rate type (priceFor).
+// base price for it (the card's slabs), the courier's surcharge by destination (surchargeFor), then its margin, ESS,
+// FSC and GST for the rate type (priceFor).
 
 const D = Prisma.Decimal;
 type Decimal = Prisma.Decimal;
@@ -66,19 +67,33 @@ export function freightFor(entries: PriceEntry[], kg: string): Freight | null {
   return null;
 }
 
-export type Pricing = { ess: string; fscPercent: string; gstPercent: string };
+export type Surcharge = { name: string; countries: string[]; perKg: string; minCharge: string };
+
+/**
+ * A courier's surcharge by destination (FedEx's demand surcharge, Aramex's ESS): the region listing the country, else
+ * the one listing none (every other country); ₹ per chargeable kg, at least its minimum. null: no region covers it.
+ */
+export function surchargeFor(regions: Surcharge[], country: string, chargeableKg: string): { region: string; amount: string } | null {
+  const r = regions.find((x) => x.countries.includes(country)) ?? regions.find((x) => !x.countries.length);
+  if (!r) return null;
+  const perKg = new D(r.perKg).mul(chargeableKg);
+  return { region: r.name, amount: (perKg.lt(r.minCharge) ? new D(r.minCharge) : perKg).toString() };
+}
+
+export type Pricing = { marginPercent: string; ess: string; fscPercent: string; gstPercent: string };
 export type Price = { price: string; gstPercent: string; gst: string; total: string };
 
 const money = (d: Decimal) => d.toDecimalPlaces(2, D.ROUND_HALF_UP);
 
 /**
- * The customer's price from the rate card's base price and the courier's pricing for the rate type:
- * FSC = base × FSC %; price = base + ESS + FSC; GST = price × GST %; total = price + GST. The price and GST are
- * rounded to the paisa (half up), so price + GST is the total shown. Base, ESS and FSC are never returned on their own.
+ * The customer's price from the rate card's base price, the courier's pricing for the rate type and the surcharge by
+ * destination: rate = base + margin %; FSC = (rate + ESS + surcharge) × FSC %; price = rate + ESS + surcharge + FSC;
+ * GST = price × GST %; total = price + GST. The price and GST are rounded to the paisa (half up), so price + GST is the
+ * total shown. Base, margin, ESS, surcharge and FSC are never returned on their own.
  */
-export function priceFor(base: string, p: Pricing): Price {
-  const b = new D(base);
-  const price = money(b.plus(p.ess).plus(b.mul(p.fscPercent).div(100)));
+export function priceFor(base: string, p: Pricing, surcharge = "0"): Price {
+  const charged = new D(base).mul(new D(p.marginPercent).div(100).plus(1)).plus(p.ess).plus(surcharge);
+  const price = money(charged.mul(new D(p.fscPercent).div(100).plus(1)));
   const gst = money(price.mul(p.gstPercent).div(100));
   return { price: price.toFixed(2), gstPercent: new D(p.gstPercent).toString(), gst: gst.toFixed(2), total: price.plus(gst).toFixed(2) };
 }

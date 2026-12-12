@@ -252,3 +252,71 @@ export const COUNTRIES: readonly (readonly [code: string, name: string])[] = [
   ["ZM", "Zambia"],
   ["ZW", "Zimbabwe"],
 ];
+
+const NAME_OF = new Map(COUNTRIES.map(([code, name]) => [code, name]));
+/** The CLDR name of an ISO code ("DE" → "Germany"). */
+export const countryName = (code: string) => NAME_OF.get(code) ?? code;
+/** The ISO code of a CLDR name exactly as listed (case aside): what /settings/countries offers. */
+export const codeOfName = (name: string) => COUNTRIES.find(([, n]) => n.toLowerCase() === name.trim().toLowerCase())?.[0] ?? null;
+
+/** Names compared loosely: accents, case, "&" / "and", "St." / "Saint" and punctuation aside. */
+const fold = (s: string) =>
+  s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/\bst\b\.?/g, "saint")
+    .replace(/['’.]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+
+// How courier rate sheets write countries that CLDR names otherwise (the client's FedEx and Aramex sheets, 2026-12)
+const ALIASES: Record<string, string> = {
+  US: "usa|us|united states of america|america",
+  GB: "uk|great britain|britain|england",
+  AE: "uae",
+  SA: "ksa",
+  BS: "bahama",
+  BQ: "bonaire|bonaire sint eustatius and saba",
+  BA: "bosnia herzegovina|bosnia",
+  CG: "congo|republic of the congo",
+  CD: "democratic republic of the congo|dr congo|drc",
+  CI: "ivory coast",
+  CZ: "czech republic",
+  TL: "east timor",
+  FO: "faeroe islands",
+  HK: "hong kong",
+  MO: "macau sar china|macau|macao",
+  MK: "macedonia",
+  MS: "monserrat",
+  MM: "myanmar|burma",
+  PS: "palestinian territory|palestine|palestine autonomous",
+  PH: "phillipines",
+  MD: "republic of moldova",
+  RU: "russian federation",
+  KR: "republic of korea",
+  SX: "saint maarten",
+  VC: "saint vincent and the grenadines",
+  SZ: "swaziland",
+  SY: "syrian arab republic",
+  TR: "turkey",
+  TZ: "united republic of tanzania",
+  VN: "viet nam",
+};
+const BY_NAME = new Map<string, string>([
+  ...COUNTRIES.map(([code, name]) => [fold(name), code] as const),
+  ...Object.entries(ALIASES).flatMap(([code, names]) => names.split("|").map((n) => [fold(n), code] as const)),
+]);
+
+/**
+ * The ISO code of a country as a rate card writes it: "Germany", "U.S.A -REST OF COUNTRY", "United Kingdom (G B)",
+ * "Hong Kong SAR, China", "Puerto Rico - Aguadilla". null when it isn't a country this knows: never a guess.
+ */
+export function countryCode(destination: string): string | null {
+  const whole = BY_NAME.get(fold(destination));
+  if (whole) return whole;
+  // Without what follows the name: "(G B)", " - REST OF COUNTRY"
+  const head = destination.split(/\(|\s-/)[0]!;
+  return BY_NAME.get(fold(head)) ?? null;
+}
