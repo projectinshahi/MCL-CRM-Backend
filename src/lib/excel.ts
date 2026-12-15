@@ -146,41 +146,6 @@ async function* sheetsOf(bytes: Buffer): AsyncGenerator<SheetRows> {
   }
 }
 
-export type Grid = { name: string; rows: Cell[][] }; // rows[n] = Excel row n + 1, empty cells at the end left off
-
-/**
- * Every sheet of a workbook as a grid of cells, for files read as tables rather than as rows of records (rate cards:
- * stacked tables, notes, zone lists side by side). Bounded, so a huge file is refused instead of filling memory.
- */
-export async function readGrids(bytes: Buffer, limits = { rowsPerSheet: 20_000, cells: 1_000_000 }): Promise<Grid[]> {
-  const grids: Grid[] = [];
-  let cells = 0;
-  try {
-    for await (const sheet of sheetsOf(bytes)) {
-      const rows: Cell[][] = [];
-      for await (const row of sheet.rows) {
-        if (row.number > limits.rowsPerSheet)
-          throw new AppError(422, "TOO_MANY_ROWS", `The sheet “${sheet.name}” has more than ${limits.rowsPerSheet.toLocaleString("en-IN")} rows.`, { file: "Too many rows." });
-        const values = Array.from(row.values, (v) => cellOf(v)); // ExcelJS leaves holes for empty cells: null, not a hole
-        let n = values.length;
-        while (n && values[n - 1] === null) n--;
-        if (!n) continue;
-        cells += n;
-        if (cells > limits.cells) throw new AppError(422, "WORKBOOK_TOO_LARGE", "This workbook has too many cells to read. Remove the sheets you don't need and upload it again.", { file: "Too many cells." });
-        while (rows.length < row.number - 1) rows.push([]);
-        rows[row.number - 1] = values.slice(0, n);
-      }
-      grids.push({ name: sheet.name, rows });
-    }
-  } catch (e) {
-    if (e instanceof AppError) throw e;
-    logger.warn({ reason: String((e as Error)?.message ?? e) }, "an uploaded workbook could not be read");
-    throw new AppError(422, "UNREADABLE_EXCEL", "The workbook couldn't be read. Open it in Excel, save it again as .xlsx, and upload that.", { file: "This workbook couldn't be read." });
-  }
-  if (!grids.some((g) => g.rows.length)) throw new AppError(422, "EMPTY_WORKBOOK", "Every sheet in this workbook is empty.", { file: "No rows to read." });
-  return grids;
-}
-
 /**
  * Reads one sheet of an .xlsx workbook: finds its header row, then hands over the data rows below it. Every sheet's
  * name and size is returned, so another can be picked. Throws AppError for anything the user can act on.

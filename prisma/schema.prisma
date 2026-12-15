@@ -111,7 +111,6 @@ model User {
   importMappings    ImportMapping[]
   rateCardsCreated  RateCard[]           @relation("RateCardCreator")
   rateCardsUpdated  RateCard[]           @relation("RateCardUpdater")
-  rateImports       RateImport[]
   weightRules       WeightRule[]
 
   @@index([roleId])
@@ -697,69 +696,40 @@ model ImportMapping {
 }
 
 // ---------- Courier rate management (Settings → Courier Rate Management) ----------
-// Couriers, their accounts, how each works out the weight it charges for, and their rate cards, all entered or
-// uploaded by administrators: no courier, price, weight slab or charge is built in. The Rate Calculator reads these.
+// Rate cards, each complete in itself (prices, surcharge groups, FSC, GST), and how each courier works out the weight it
+// charges for, all entered by administrators: no courier, price, weight slab or charge is built in. The Rate Calculator
+// reads these.
 
+// A courier as rate cards name it: made from a card's name, so cards with one name share it and its weight rules.
 model Courier {
   id        String   @id @default(uuid()) @db.Uuid
-  name      String   @unique // as administrators write it: "DTDC", "FedEx", "DHL", …
-  active    Boolean  @default(true)
+  name      String   @unique // as the card names it: "DTDC", "FedEx", "DHL", …
+  active    Boolean  @default(true) // ponytail: not used since 2026-12-14 (a card's own Active switch decides)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   accounts    CourierAccount[]
   weightRules WeightRule[]
   rateCards   RateCard[]
-  pricing     CourierPricing[]
-  surcharges  CourierSurcharge[]
 
   @@map("couriers")
 }
 
-// The rate types: each has its own rate cards and its own margin, ESS, FSC and GST per courier.
+// The rate types: each has its own rate cards.
 enum RateType {
   b2b
   dc
   co_courier
 }
 
-// What the calculator adds to a courier's rate-card price, for one rate type: rate = base + margin (%); price = rate +
-// ESS + the surcharge by destination + FSC (% of all three), then GST (% of that price). A rate type without a row here
-// isn't priced for the courier.
-model CourierPricing {
-  courierId     String   @map("courier_id") @db.Uuid
-  rateType      RateType @map("rate_type")
-  marginPercent Decimal  @default(0) @map("margin_percent") @db.Decimal(7, 3)
-  ess           Decimal  @db.Decimal(14, 2) // ₹, fixed
-  fscPercent    Decimal  @map("fsc_percent") @db.Decimal(7, 3)
-  gstPercent    Decimal  @map("gst_percent") @db.Decimal(7, 3)
-  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
-
-  courier Courier @relation(fields: [courierId], references: [id], onDelete: Cascade)
-
-  @@id([courierId, rateType])
-  @@map("courier_pricing")
+// What a card's FSC is a percentage of. GST is always on the rate, surcharge and FSC together.
+enum FormulaMode {
+  rate_and_surcharge // FSC = (rate + surcharge) × FSC %
+  rate_only // FSC = rate × FSC %
 }
 
-// A courier's surcharge by destination country on its international rates (FedEx's demand surcharge, Aramex's ESS):
-// ₹ per chargeable kg, at least the minimum, for every rate type. The region with no countries covers every country
-// not in another region.
-model CourierSurcharge {
-  id        String   @id @default(uuid()) @db.Uuid
-  courierId String   @map("courier_id") @db.Uuid
-  position  Int // the order administrators list them in
-  name      String // "Europe", "Rest of World", …
-  countries String[] // ISO 3166-1 alpha-2 codes
-  perKg     Decimal  @map("per_kg") @db.Decimal(14, 2)
-  minCharge Decimal  @default(0) @map("min_charge") @db.Decimal(14, 2)
-
-  courier Courier @relation(fields: [courierId], references: [id], onDelete: Cascade)
-
-  @@unique([courierId, name])
-  @@map("courier_surcharges")
-}
-
-// A customer account with a courier (its own negotiated rates). Rate cards without one are the courier's general rates.
+// ponytail: accounts aren't entered since 2026-12-14 (rate cards are self-contained) and none exist; kept, with
+// rate_cards.account_id always null, until the client confirms they won't come back.
 model CourierAccount {
   id        String   @id @default(uuid()) @db.Uuid
   courierId String   @map("courier_id") @db.Uuid
@@ -776,11 +746,11 @@ model CourierAccount {
   @@map("courier_accounts")
 }
 
-// How a courier works out the weight it charges for: for all its services, or for one service.
+// How a courier works out the weight it charges for.
 model WeightRule {
   id              String   @id @default(uuid()) @db.Uuid
   courierId       String   @map("courier_id") @db.Uuid
-  service         String   @default("") // "" = every service of the courier
+  service         String   @default("") // always "" since 2026-12-14 (services aren't entered): one rule per courier
   useVolumetric   Boolean  @default(true) @map("use_volumetric") // chargeable weight = the greater of actual and dimensional
   divisor         Int? // dimensional weight (kg) = length × width × height (cm) ÷ divisor
   minChargeableKg Decimal? @map("min_chargeable_kg") @db.Decimal(10, 3)
@@ -812,29 +782,26 @@ enum RateKind {
   additional // the price per further unitKg above fromKg, added to the flat price at fromKg
 }
 
-// One rate table of a courier (and account), as uploaded: valid from effectiveFrom to effectiveTo (inclusive).
+// A rate card: its country groups (each with its countries, surcharge and weight-slab prices), FSC and GST. Since
+// 2026-12-14 only its name, rate type, FSC, GST, formula and Active are entered: the courier is the one named like the
+// card, and the account, scope, service, contents, origin, dates and currency keep the defaults set when it is made.
 model RateCard {
   id            String       @id @default(uuid()) @db.Uuid
   courierId     String       @map("courier_id") @db.Uuid
-  accountId     String?      @map("account_id") @db.Uuid // null: the courier's general rates
+  accountId     String?      @map("account_id") @db.Uuid // always null (see CourierAccount)
   name          String
   rateType      RateType     @default(b2b) @map("rate_type")
-  scope         RateScope
+  fscPercent    Decimal      @map("fsc_percent") @db.Decimal(7, 3)
+  gstPercent    Decimal      @map("gst_percent") @db.Decimal(7, 3)
+  formulaMode   FormulaMode  @default(rate_and_surcharge) @map("formula_mode")
+  scope         RateScope    @default(international)
   service       String       @default("")
   contents      RateContents @default(any)
-  origin        String       @default("") // where the shipments leave from, as on the card ("" = not stated)
+  origin        String       @default("")
   currency      String       @default("INR")
   effectiveFrom DateTime     @map("effective_from") @db.Date
   effectiveTo   DateTime?    @map("effective_to") @db.Date
-  active        Boolean      @default(true)
-  // ponytail: fuelPercent, gstPercent, gstIncluded and charges are no longer used (since 2026-11-30 the courier's
-  // CourierPricing replaces them); kept so no data is lost; drop them in a later migration once the client agrees.
-  fuelPercent   Decimal?     @map("fuel_percent") @db.Decimal(7, 3) // fuel surcharge, on the freight
-  gstPercent    Decimal?     @map("gst_percent") @db.Decimal(7, 3)
-  gstIncluded   Boolean      @default(false) @map("gst_included") // the card's prices include GST
-  charges       Json         @default("[]") // other charges: [{ label, type: "fixed" | "percent", value }]
-  importId      String?      @map("import_id") @db.Uuid
-  layout        Json? // how the table was read from the workbook: sheet, rows, columns, units, weight readings
+  active        Boolean      @default(true) // used by the calculator
   createdById   String       @map("created_by") @db.Uuid
   updatedById   String?      @map("updated_by") @db.Uuid
   createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
@@ -842,77 +809,50 @@ model RateCard {
 
   courier   Courier         @relation(fields: [courierId], references: [id], onDelete: Restrict)
   account   CourierAccount? @relation(fields: [accountId], references: [id], onDelete: Restrict)
-  import    RateImport?     @relation(fields: [importId], references: [id], onDelete: Restrict)
   createdBy User            @relation("RateCardCreator", fields: [createdById], references: [id], onDelete: Restrict)
   updatedBy User?           @relation("RateCardUpdater", fields: [updatedById], references: [id], onDelete: Restrict)
   entries   RateEntry[]
-  zones     RateZone[]
+  groups    RateCardGroup[]
 
   @@index([courierId, accountId])
   @@map("rate_cards")
 }
 
-// One price of a rate card: for a zone (or destination) and a weight slab, exactly as in the file.
+// A rate card's country group: the countries it covers (none: every country not in another group, Rest of World), its
+// surcharge (₹ per chargeable kg, at least the minimum: FedEx's demand surcharge, Aramex's ESS, a fixed ESS) and its
+// weight-slab prices. A country is in one group of a card at most.
+model RateCardGroup {
+  id         String   @id @default(uuid()) @db.Uuid
+  rateCardId String   @map("rate_card_id") @db.Uuid
+  position   Int // the order administrators list them in
+  name       String // "Zone G · USA", "Europe", "Rest of World", …
+  countries  String[] // ISO 3166-1 alpha-2 codes
+  perKg      Decimal  @default(0) @map("per_kg") @db.Decimal(14, 2)
+  minCharge  Decimal  @default(0) @map("min_charge") @db.Decimal(14, 2)
+
+  rateCard RateCard    @relation(fields: [rateCardId], references: [id], onDelete: Cascade)
+  entries  RateEntry[]
+
+  @@unique([rateCardId, name])
+  @@map("rate_card_groups")
+}
+
+// One weight-slab price of a country group.
 model RateEntry {
   id         String   @id @default(uuid()) @db.Uuid
   rateCardId String   @map("rate_card_id") @db.Uuid
-  zone       String // the column or row heading as written: "Zone A", "GERMANY", "AUSTRIA, BELGIUM"
-  zoneKey    String   @map("zone_key") // normalised for matching
+  groupId    String   @map("group_id") @db.Uuid
   kind       RateKind
   fromKg     Decimal  @map("from_kg") @db.Decimal(16, 8)
   toKg       Decimal? @map("to_kg") @db.Decimal(16, 8)
   unitKg     Decimal? @map("unit_kg") @db.Decimal(16, 8)
-  price      Decimal  @db.Decimal(24, 10) // as in the file, to Excel's 15 significant digits: never rounded
+  price      Decimal  @db.Decimal(24, 10) // exact: never rounded
   label      String // the weight as written: "0.5", "20-44", "6 KG ABOVE PER KG"
-  cell       String // where it came from, e.g. RATE SHEET!C19
 
-  rateCard RateCard @relation(fields: [rateCardId], references: [id], onDelete: Cascade)
+  rateCard RateCard      @relation(fields: [rateCardId], references: [id], onDelete: Cascade)
+  group    RateCardGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
 
-  @@index([rateCardId, zoneKey])
+  @@index([rateCardId])
+  @@index([groupId])
   @@map("rate_entries")
-}
-
-// A rate card's destination list: which zone each destination (country, postcode, city…) belongs to.
-model RateZone {
-  id          String @id @default(uuid()) @db.Uuid
-  rateCardId  String @map("rate_card_id") @db.Uuid
-  destination String // as written
-  key         String // normalised for matching
-  zone        String // as written
-  zoneKey     String @map("zone_key")
-  cell        String
-
-  rateCard RateCard @relation(fields: [rateCardId], references: [id], onDelete: Cascade)
-
-  @@index([rateCardId, key])
-  @@map("rate_zones")
-}
-
-// An uploaded rate workbook, kept as read (every sheet's cells): the source of its rate cards, for auditing.
-model RateImport {
-  id          String   @id @default(uuid()) @db.Uuid
-  fileName    String   @map("file_name")
-  fileSize    Int      @map("file_size")
-  fileHash    String   @map("file_hash")
-  createdById String   @map("created_by") @db.Uuid
-  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-
-  createdBy User              @relation(fields: [createdById], references: [id], onDelete: Restrict)
-  sheets    RateImportSheet[]
-  cards     RateCard[]
-
-  @@index([createdAt(sort: Desc)])
-  @@map("rate_imports")
-}
-
-model RateImportSheet {
-  importId String @map("import_id") @db.Uuid
-  index    Int // position in the workbook, from 0
-  name     String
-  rows     Json // the cells as read, by Excel row: [[cell, …], …] (text, number, true/false, { d }, { e }, null)
-
-  import RateImport @relation(fields: [importId], references: [id], onDelete: Cascade)
-
-  @@id([importId, index])
-  @@map("rate_import_sheets")
 }

@@ -1,8 +1,8 @@
 import { Prisma } from "../../generated/prisma/client.ts";
 
 // The price of a shipment from a rate card, in exact decimals: the chargeable weight (the courier's weight rule), the
-// base price for it (the card's slabs), the courier's surcharge by destination (surchargeFor), then its margin, ESS,
-// FSC and GST for the rate type (priceFor).
+// card's country group for the destination (groupFor), that group's rate for the weight (freightFor) and surcharge
+// (surchargeOf), then the card's FSC and GST (priceFor).
 
 const D = Prisma.Decimal;
 type Decimal = Prisma.Decimal;
@@ -19,7 +19,7 @@ export function chargeableWeight(actualKg: string, dims: Dimensions | null, rule
   let volumetric: Decimal | null = null;
   if (rule?.useVolumetric && dims && rule.divisor)
     volumetric = new D(dims.lengthCm).mul(dims.widthCm).mul(dims.heightCm).mul(dims.pieces ?? 1).div(rule.divisor).toDecimalPlaces(3, D.ROUND_UP);
-  else if (dims && !rule?.divisor) notes.push("No dimensional divisor is set for this courier, so the dimensions aren't used.");
+  else if (dims && !rule?.divisor) notes.push("No dimensional divisor is set for this card, so the dimensions aren't used.");
   let w = volumetric && volumetric.gt(actual) ? volumetric : actual;
   if (volumetric) notes.push(volumetric.gt(actual) ? `Dimensional weight ${volumetric} kg is more than the actual weight, so it is charged.` : `Actual weight is more than the dimensional weight (${volumetric} kg).`);
   if (rule?.minChargeableKg && w.lt(rule.minChargeableKg)) {
@@ -32,15 +32,15 @@ export function chargeableWeight(actualKg: string, dims: Dimensions | null, rule
     if (!rounded.eq(w)) notes.push(`Rounded up to the next ${band.stepKg} kg.`);
     w = rounded;
   }
-  if (!rule) notes.push("This courier has no weight rule, so the weight is charged as entered.");
+  if (!rule) notes.push("This card has no weight rule, so the weight is charged as entered.");
   return { actualKg: actual.toString(), volumetricKg: volumetric?.toString() ?? null, chargeableKg: w.toString(), notes };
 }
 
-export type PriceEntry = { kind: "flat" | "per_kg" | "additional"; fromKg: string; toKg: string | null; unitKg: string | null; price: string; label: string; cell: string };
+export type PriceEntry = { kind: "flat" | "per_kg" | "additional"; fromKg: string; toKg: string | null; unitKg: string | null; price: string; label: string };
 export type Freight = { amount: string; basis: string; entry: PriceEntry };
 
 /**
- * The freight for a weight from one zone's prices: the flat slab that covers it; above the largest flat slab, the
+ * The freight for a weight from one group's prices: the flat slab that covers it; above the largest flat slab, the
  * per-kg band it falls in (the one starting nearest below it); else the additional-weight price on top of the largest
  * flat slab. null when the card has no price for that weight: none is ever made up.
  */
@@ -67,33 +67,38 @@ export function freightFor(entries: PriceEntry[], kg: string): Freight | null {
   return null;
 }
 
-export type Surcharge = { name: string; countries: string[]; perKg: string; minCharge: string };
-
-/**
- * A courier's surcharge by destination (FedEx's demand surcharge, Aramex's ESS): the region listing the country, else
- * the one listing none (every other country); ₹ per chargeable kg, at least its minimum. null: no region covers it.
- */
-export function surchargeFor(regions: Surcharge[], country: string, chargeableKg: string): { region: string; amount: string } | null {
-  const r = regions.find((x) => x.countries.includes(country)) ?? regions.find((x) => !x.countries.length);
-  if (!r) return null;
-  const perKg = new D(r.perKg).mul(chargeableKg);
-  return { region: r.name, amount: (perKg.lt(r.minCharge) ? new D(r.minCharge) : perKg).toString() };
+/** A card's country group for a destination's country: the group listing it, else Rest of World (the one listing none). null: not on the card. */
+export function groupFor<G extends { countries: string[] }>(groups: G[], country: string): G | null {
+  return groups.find((g) => g.countries.includes(country)) ?? groups.find((g) => !g.countries.length) ?? null;
 }
 
-export type Pricing = { marginPercent: string; ess: string; fscPercent: string; gstPercent: string };
-export type Price = { price: string; gstPercent: string; gst: string; total: string };
+/** A group's surcharge (FedEx's demand surcharge, Aramex's ESS, a fixed ESS): ₹ per chargeable kg, at least its minimum. */
+export function surchargeOf(g: { perKg: string | Decimal; minCharge: string | Decimal }, chargeableKg: string): string {
+  const perKg = new D(g.perKg).mul(chargeableKg);
+  return (perKg.lt(g.minCharge) ? new D(g.minCharge) : perKg).toString();
+}
+
+export type Pricing = { fscPercent: string; gstPercent: string; formulaMode: "rate_and_surcharge" | "rate_only" };
+export type Price = { price: string; gstPercent: string; gst: string; total: string; breakdown: { rate: string; surcharge: string; fscPercent: string; fsc: string } };
 
 const money = (d: Decimal) => d.toDecimalPlaces(2, D.ROUND_HALF_UP);
 
 /**
- * The customer's price from the rate card's base price, the courier's pricing for the rate type and the surcharge by
- * destination: rate = base + margin %; FSC = (rate + ESS + surcharge) × FSC %; price = rate + ESS + surcharge + FSC;
+ * The customer's price from the card's rate for the weight, the surcharge by destination and the card's FSC and GST:
+ * FSC = (rate + surcharge) × FSC % (rate_and_surcharge) or rate × FSC % (rate_only); price = rate + surcharge + FSC;
  * GST = price × GST %; total = price + GST. The price and GST are rounded to the paisa (half up), so price + GST is the
- * total shown. Base, margin, ESS, surcharge and FSC are never returned on their own.
+ * total shown. The breakdown (for administrators only) shows the rate to the paisa and the FSC that makes up the price.
  */
-export function priceFor(base: string, p: Pricing, surcharge = "0"): Price {
-  const charged = new D(base).mul(new D(p.marginPercent).div(100).plus(1)).plus(p.ess).plus(surcharge);
-  const price = money(charged.mul(new D(p.fscPercent).div(100).plus(1)));
+export function priceFor(rate: string, p: Pricing, surcharge = "0"): Price {
+  const fsc = new D(p.fscPercent).div(100).plus(1);
+  const price = money(p.formulaMode === "rate_only" ? new D(rate).mul(fsc).plus(surcharge) : new D(rate).plus(surcharge).mul(fsc));
   const gst = money(price.mul(p.gstPercent).div(100));
-  return { price: price.toFixed(2), gstPercent: new D(p.gstPercent).toString(), gst: gst.toFixed(2), total: price.plus(gst).toFixed(2) };
+  const shownRate = money(new D(rate));
+  return {
+    price: price.toFixed(2),
+    gstPercent: new D(p.gstPercent).toString(),
+    gst: gst.toFixed(2),
+    total: price.plus(gst).toFixed(2),
+    breakdown: { rate: shownRate.toFixed(2), surcharge: new D(surcharge).toFixed(2), fscPercent: new D(p.fscPercent).toString(), fsc: price.minus(shownRate).minus(surcharge).toFixed(2) },
+  };
 }

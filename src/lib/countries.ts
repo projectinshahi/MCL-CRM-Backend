@@ -1,7 +1,12 @@
-// ISO 3166-1 alpha-2 countries and territories (all 249), English names from CLDR (Node's Intl data, 2026-11-13).
-// Reference data only: the destinations a rate card can name. None is active until an administrator enables it
-// (Settings → Courier Rates → Countries & Zones); rates themselves always come from the database.
-export const COUNTRIES: readonly (readonly [code: string, name: string])[] = [
+import { createRequire } from "node:module";
+import iso from "i18n-iso-countries";
+
+// The countries and territories the CRM knows (rate cards' country groups, the calculator, leads' destinations, shipment
+// imports): every ISO 3166-1 alpha-2 code i18n-iso-countries lists (the 249 ISO codes, and Kosovo, XK), by its English
+// name from CLDR (Node's Intl data, 2026-11-13: the names the pickers offer and leads store), else the library's.
+iso.registerLocale(createRequire(import.meta.url)("i18n-iso-countries/langs/en.json"));
+
+const CLDR: readonly (readonly [code: string, name: string])[] = [
   ["AD", "Andorra"],
   ["AE", "United Arab Emirates"],
   ["AF", "Afghanistan"],
@@ -252,6 +257,13 @@ export const COUNTRIES: readonly (readonly [code: string, name: string])[] = [
   ["ZM", "Zambia"],
   ["ZW", "Zimbabwe"],
 ];
+const CLDR_NAME = new Map(CLDR);
+export const COUNTRIES: readonly (readonly [code: string, name: string])[] = [
+  ...CLDR,
+  ...Object.keys(iso.getAlpha2Codes())
+    .filter((code) => !CLDR_NAME.has(code))
+    .map((code) => [code, iso.getName(code, "en") ?? code] as const),
+];
 
 const NAME_OF = new Map(COUNTRIES.map(([code, name]) => [code, name]));
 /** The CLDR name of an ISO code ("DE" → "Germany"). */
@@ -308,15 +320,19 @@ const BY_NAME = new Map<string, string>([
   ...COUNTRIES.map(([code, name]) => [fold(name), code] as const),
   ...Object.entries(ALIASES).flatMap(([code, names]) => names.split("|").map((n) => [fold(n), code] as const)),
 ]);
+// Every English name i18n-iso-countries gives a country ("Korea, Republic of", "Virgin Islands, British", "The Gambia"),
+// for names the two lists above don't know. null: it gives the name to two countries ("Congo"), so it isn't used.
+const ISO_NAMES = new Map<string, string | null>();
+for (const [code, names] of Object.entries(iso.getNames("en", { select: "all" }) as unknown as Record<string, string[]>))
+  for (const key of names.map(fold)) ISO_NAMES.set(key, ISO_NAMES.has(key) && ISO_NAMES.get(key) !== code ? null : code);
 
 /**
  * The ISO code of a country as a rate card writes it: "Germany", "U.S.A -REST OF COUNTRY", "United Kingdom (G B)",
- * "Hong Kong SAR, China", "Puerto Rico - Aguadilla". null when it isn't a country this knows: never a guess.
+ * "Hong Kong SAR, China", "Puerto Rico - Aguadilla", "Korea, Republic of". The CLDR names and courier aliases first,
+ * then the library's names. null when it isn't a country this knows: never a guess.
  */
 export function countryCode(destination: string): string | null {
-  const whole = BY_NAME.get(fold(destination));
-  if (whole) return whole;
   // Without what follows the name: "(G B)", " - REST OF COUNTRY"
   const head = destination.split(/\(|\s-/)[0]!;
-  return BY_NAME.get(fold(head)) ?? null;
+  return BY_NAME.get(fold(destination)) ?? BY_NAME.get(fold(head)) ?? ISO_NAMES.get(fold(destination)) ?? ISO_NAMES.get(fold(head)) ?? null;
 }

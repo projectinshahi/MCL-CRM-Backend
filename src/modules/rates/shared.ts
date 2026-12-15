@@ -1,11 +1,10 @@
 import { z } from "zod";
-import { invalid, notFound } from "../../lib/errors.ts";
-import { dateOnly } from "../../lib/format.ts";
-import { dateOnlyStr, text } from "../../lib/http.ts";
+import { notFound } from "../../lib/errors.ts";
+import { text } from "../../lib/http.ts";
 import { prisma } from "../../lib/prisma.ts";
 
 export const RATE_TYPES = ["b2b", "dc", "co_courier"] as const;
-export const RATE_TYPE_NAMES = { b2b: "B2B", dc: "DC", co_courier: "Co-Courier" } as const;
+export const FORMULA_MODES = ["rate_and_surcharge", "rate_only"] as const;
 
 /** A percentage as exact text: 0 to 100, up to 3 decimals. */
 export const percent = z
@@ -16,70 +15,42 @@ export const percent = z
 /** Rupees as exact text, up to 2 decimals. */
 export const rupees = z.union([z.string(), z.number()]).transform((v) => String(v).trim()).pipe(z.string().regex(/^\d{1,9}(\.\d{1,2})?$/, "Enter an amount in ₹, e.g. 150"));
 
-/** A rate card's details: its rate type, who it is for and when it applies. */
-export const cardDetails = z
+/**
+ * What is entered for a rate card: its name (the courier is the one named like it), rate type, FSC and GST, what FSC
+ * is a percentage of (formulaMode), and whether the calculator uses it.
+ */
+export const cardFields = z
   .object({
-    courierId: z.uuid(),
-    accountId: z.uuid().nullable().default(null),
     name: text(120),
     rateType: z.enum(RATE_TYPES).default("b2b"),
-    scope: z.enum(["domestic", "international"]),
-    service: z.string().trim().max(120).default(""),
-    contents: z.enum(["any", "document", "non_document"]).default("any"),
-    origin: z.string().trim().max(120).default(""),
-    currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/, "A 3-letter currency code, e.g. INR").default("INR"),
-    effectiveFrom: dateOnlyStr,
-    effectiveTo: dateOnlyStr.nullable().default(null),
+    fscPercent: percent,
+    gstPercent: percent,
+    formulaMode: z.enum(FORMULA_MODES).default("rate_and_surcharge"),
     active: z.boolean().default(true),
   })
-  .refine((d) => !d.effectiveTo || d.effectiveTo >= d.effectiveFrom, { message: "The expiry date must be on or after the effective date.", path: ["effectiveTo"] });
+  .strict();
 
-/** The courier exists, and the account (if any) is one of its accounts. */
-export async function checkAccount(courierId: string, accountId: string | null) {
-  const courier = await prisma.courier.findUnique({ where: { id: courierId }, select: { id: true } });
-  if (!courier) throw invalid({ courierId: "Choose a courier." });
-  if (accountId) {
-    const account = await prisma.courierAccount.findUnique({ where: { id: accountId }, select: { courierId: true } });
-    if (!account || account.courierId !== courierId) throw invalid({ accountId: "This account isn't one of the courier's accounts." });
-  }
-}
+export const cardInclude = { createdBy: { select: { id: true, name: true } }, _count: { select: { entries: true, groups: true } } } as const;
 
-/** A rate card as the API shows it (without its prices). */
+/** A rate card as the API shows it (without its country groups): how many groups and prices it has. */
 export async function toCard(id: string) {
-  const c = await prisma.rateCard.findUnique({
-    where: { id },
-    include: {
-      courier: { select: { id: true, name: true } },
-      account: { select: { id: true, name: true } },
-      import: { select: { id: true, fileName: true } },
-      createdBy: { select: { id: true, name: true } },
-      _count: { select: { entries: true, zones: true } },
-    },
-  });
+  const c = await prisma.rateCard.findUnique({ where: { id }, include: cardInclude });
   if (!c) throw notFound("Rate card");
   return cardView(c);
 }
 
-type CardRow = NonNullable<Awaited<ReturnType<typeof prisma.rateCard.findFirst<{ include: { courier: { select: { id: true; name: true } }; account: { select: { id: true; name: true } }; import: { select: { id: true; fileName: true } }; createdBy: { select: { id: true; name: true } }; _count: { select: { entries: true; zones: true } } } }>>>>;
+type CardRow = NonNullable<Awaited<ReturnType<typeof prisma.rateCard.findFirst<{ include: typeof cardInclude }>>>>;
 
 export const cardView = (c: CardRow) => ({
   id: c.id,
   name: c.name,
   rateType: c.rateType,
-  courier: c.courier,
-  account: c.account,
-  scope: c.scope,
-  service: c.service,
-  contents: c.contents,
-  origin: c.origin,
-  currency: c.currency,
-  effectiveFrom: dateOnly(c.effectiveFrom),
-  effectiveTo: c.effectiveTo && dateOnly(c.effectiveTo),
+  fscPercent: c.fscPercent.toString(),
+  gstPercent: c.gstPercent.toString(),
+  formulaMode: c.formulaMode,
   active: c.active,
+  groups: c._count.groups,
   prices: c._count.entries,
-  destinations: c._count.zones,
-  import: c.import,
-  layout: c.layout,
   createdBy: c.createdBy,
   createdAt: c.createdAt,
   updatedAt: c.updatedAt,
