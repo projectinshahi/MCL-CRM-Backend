@@ -33,7 +33,7 @@ describe("pricing a shipment", () => {
     expect(freightFor(canada, "0.90718474")).toMatchObject({ amount: "4005.0296" }); // 2 lb × 2002.5148
   });
 
-  const card = { fscPercent: "0", gstPercent: "0", formulaMode: "rate_and_surcharge" } as const;
+  const card = { fscPercent: "0", gstPercent: "0", formulaMode: "ds" } as const;
   const only = (p: ReturnType<typeof priceFor>) => ({ price: p.price, gstPercent: p.gstPercent, gst: p.gst, total: p.total });
   it("prices = rate + surcharge + FSC (% of both, or of the rate only), then GST on the price, to the paisa", () => {
     // FSC 29% of (2596.89 + 150) = 796.5981; price 3543.4881; GST 18% of 3543.49 = 637.8282
@@ -46,6 +46,8 @@ describe("pricing a shipment", () => {
       price: "3499.99", gstPercent: "18", gst: "630.00", total: "4129.99",
       breakdown: { rate: "2596.89", surcharge: "150.00", fscPercent: "29", fsc: "753.10" },
     });
+    // RATE + ESS + FSC + GST is the same sum as RATE + DS + FSC + GST: only the surcharge's name differs
+    expect(priceFor("2596.89", { ...card, fscPercent: "29", gstPercent: "18", formulaMode: "ess" }, "150")).toEqual(priceFor("2596.89", { ...card, fscPercent: "29", gstPercent: "18" }, "150"));
     expect(only(priceFor("1555", card))).toEqual({ price: "1555.00", gstPercent: "0", gst: "0.00", total: "1555.00" });
     // A per-lb rate keeps its 4 decimals until the price is rounded: 4005.0296 + 400.50296 = 4405.53256; the breakdown's
     // rate is shown to the paisa and its FSC makes up the price
@@ -86,8 +88,8 @@ describe("pricing a shipment", () => {
     expect(surcharge([{ name: "India", countries: ["IN"], perKg: "0", minCharge: "0" }], "IN", "2")).toEqual({ group: "India", amount: "0" }); // none
   });
   it("prices the client's examples: FedEx RATE + DS + FSC 59% + GST, Aramex RATE + ESS + FSC 46% + GST", () => {
-    const fedexCard = { fscPercent: "59", gstPercent: "18", formulaMode: "rate_and_surcharge" } as const;
-    const aramexCard = { fscPercent: "46", gstPercent: "18", formulaMode: "rate_and_surcharge" } as const;
+    const fedexCard = { fscPercent: "59", gstPercent: "18", formulaMode: "ds" } as const;
+    const aramexCard = { fscPercent: "46", gstPercent: "18", formulaMode: "ess" } as const;
     // FedEx → USA, 4 kg, rate 2000: DS 480; FSC 59% of 2480 = 1463.20; 3943.20 + GST 709.776
     expect(only(priceFor("2000", fedexCard, surcharge(fedex, "US", "4")!.amount))).toEqual({ price: "3943.20", gstPercent: "18", gst: "709.78", total: "4652.98" });
     // FedEx → Israel, 0.3 kg, rate 1093.54: DS at its ₹92 minimum; FSC 59% of 1185.54 = 699.4686; GST 18% of 1885.01

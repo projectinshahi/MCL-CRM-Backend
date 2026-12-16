@@ -78,14 +78,14 @@ export function surchargeOf(g: { perKg: string | Decimal; minCharge: string | De
   return (perKg.lt(g.minCharge) ? new D(g.minCharge) : perKg).toString();
 }
 
-export type Pricing = { fscPercent: string; gstPercent: string; formulaMode: "rate_and_surcharge" | "rate_only" };
+export type Pricing = { fscPercent: string; gstPercent: string; formulaMode: "ds" | "ess" | "rate_only" };
 export type Price = { price: string; gstPercent: string; gst: string; total: string; breakdown: { rate: string; surcharge: string; fscPercent: string; fsc: string } };
 
 const money = (d: Decimal) => d.toDecimalPlaces(2, D.ROUND_HALF_UP);
 
 /**
  * The customer's price from the card's rate for the weight, the surcharge by destination and the card's FSC and GST:
- * FSC = (rate + surcharge) × FSC % (rate_and_surcharge) or rate × FSC % (rate_only); price = rate + surcharge + FSC;
+ * FSC = (rate + surcharge) × FSC % (ds and ess: the surcharge called DS or ESS) or rate × FSC % (rate_only); price = rate + surcharge + FSC;
  * GST = price × GST %; total = price + GST. The price and GST are rounded to the paisa (half up), so price + GST is the
  * total shown. The breakdown (for administrators only) shows the rate to the paisa and the FSC that makes up the price.
  */

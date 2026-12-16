@@ -722,10 +722,14 @@ enum RateType {
   co_courier
 }
 
-// What a card's FSC is a percentage of. GST is always on the rate, surcharge and FSC together.
+// A card's calculation equation (2026-12-16): what its FSC is a percentage of, and what its country groups' surcharge
+// is called. ds and ess are the same sum, FSC = (rate + surcharge) × FSC %, the surcharge named DS (FedEx Demand
+// Surcharge) or ESS (Aramex / DHL Extended Service Surcharge); rate_only: FSC = rate × FSC %. GST is always on the
+// rate, surcharge and FSC together.
 enum FormulaMode {
-  rate_and_surcharge // FSC = (rate + surcharge) × FSC %
-  rate_only // FSC = rate × FSC %
+  ds
+  ess
+  rate_only
 }
 
 // ponytail: accounts aren't entered since 2026-12-14 (rate cards are self-contained) and none exist; kept, with
@@ -793,7 +797,7 @@ model RateCard {
   rateType      RateType     @default(b2b) @map("rate_type")
   fscPercent    Decimal      @map("fsc_percent") @db.Decimal(7, 3)
   gstPercent    Decimal      @map("gst_percent") @db.Decimal(7, 3)
-  formulaMode   FormulaMode  @default(rate_and_surcharge) @map("formula_mode")
+  formulaMode   FormulaMode  @default(ds) @map("formula_mode")
   scope         RateScope    @default(international)
   service       String       @default("")
   contents      RateContents @default(any)

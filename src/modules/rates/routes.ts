@@ -9,7 +9,7 @@ import { idParam, text } from "../../lib/http.ts";
 import { prisma } from "../../lib/prisma.ts";
 import { me, requirePermission } from "../../middleware/auth.ts";
 import { chargeableWeight, freightFor, groupFor, priceFor, surchargeOf, type PriceEntry, type Rule } from "./calc.ts";
-import { cardFields, cardInclude, cardView, RATE_TYPES, rupees, toCard } from "./shared.ts";
+import { cardFields, cardInclude, cardView, newCardFields, RATE_TYPES, rupees, toCard } from "./shared.ts";
 
 // Settings → Courier Rate Management (rate cards with their country groups, each with its countries, surcharge and
 // weight-slab prices, their FSC and GST, and the couriers' weight rules: the "settings" permission) and the Rate
@@ -173,7 +173,7 @@ ratesRouter.delete("/rate-cards/:id", admin, async (req, res) => {
  * card without prices is never used by the calculator.
  */
 ratesRouter.post("/rate-cards", admin, async (req, res) => {
-  const { copyFrom, ...d } = cardFields.extend({ copyFrom: z.uuid().nullable().default(null) }).parse(req.body);
+  const { copyFrom, ...d } = newCardFields.extend({ copyFrom: z.uuid().nullable().default(null) }).parse(req.body);
   const source = copyFrom ? await prisma.rateCard.findUnique({ where: { id: copyFrom }, select: { id: true, name: true, courierId: true } }) : null;
   if (copyFrom && !source) throw notFound("Rate card");
   const actor = me(req).id;
