@@ -336,3 +336,30 @@ export function countryCode(destination: string): string | null {
   const head = destination.split(/\(|\s-/)[0]!;
   return BY_NAME.get(fold(destination)) ?? BY_NAME.get(fold(head)) ?? ISO_NAMES.get(fold(destination)) ?? ISO_NAMES.get(fold(head)) ?? null;
 }
+
+// Rows of the client's rate sheets that name several countries at once (2026-12-16): FedEx's "GCC" and Aramex's
+// "Europe / UK" (the user's list of 45, the UK included)
+const REGIONS: Record<string, string[]> = {
+  gcc: ["AE", "BH", "JO", "KW", "OM", "SA", "QA"],
+  europe: "AL AD AT BY BE BA BG HR CY CZ DK EE FI FR DE GR HU IS IE IT XK LV LI LT LU MT MD MC ME NL MK NO PL PT RO SM RS SK SI ES SE CH UA GB VA".split(" "),
+};
+
+/**
+ * What the rate cards' country picker matches typed or pasted text against (2026-12-16): every way of writing a country
+ * this knows, folded like `fold` (the front end folds the same way), to its name: the CLDR names, the courier aliases
+ * ("UK", "UAE", "KSA", "USA"), the library's English names, ISO alpha-2 and alpha-3 codes ("AE", "ARE": lower case, not
+ * folded, so "ST" stays São Tomé & Príncipe and isn't read as "Saint"), and the sheets' regions ("GCC", "Europe": several
+ * names). The first way listed wins a key; a name two countries share isn't one.
+ */
+export const COUNTRY_LOOKUP: Readonly<Record<string, string[]>> = (() => {
+  const out: Record<string, string[]> = {};
+  const add = (key: string, codes: string[]) => {
+    if (key && !(key in out)) out[key] = codes.map(countryName);
+  };
+  for (const [key, code] of BY_NAME) add(key, [code]);
+  for (const [key, code] of ISO_NAMES) if (code) add(key, [code]);
+  for (const [code] of COUNTRIES) add(code.toLowerCase(), [code]);
+  for (const [alpha3, code] of Object.entries(iso.getAlpha3Codes())) if (NAME_OF.has(code)) add(alpha3.toLowerCase(), [code]);
+  for (const [key, codes] of Object.entries(REGIONS)) add(key, codes);
+  return out;
+})();

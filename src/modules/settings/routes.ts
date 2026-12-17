@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { audit } from "../../lib/audit.ts";
-import { COUNTRIES } from "../../lib/countries.ts";
+import { COUNTRIES, COUNTRY_LOOKUP } from "../../lib/countries.ts";
 import { AppError, notFound } from "../../lib/errors.ts";
 import { idParam, text } from "../../lib/http.ts";
 import { prisma } from "../../lib/prisma.ts";
@@ -124,6 +124,10 @@ settingsRouter.delete("/settings/services/:id", requirePermission("settings"), a
 const COUNTRY_NAMES = COUNTRIES.map(([, name]) => name).sort((a, b) => a.localeCompare(b, "en"));
 settingsRouter.get("/settings/countries", requireAuth, (_req, res) => {
   res.json(COUNTRY_NAMES);
+});
+// How the rate cards' country picker reads typed or pasted countries: folded name, alias, ISO code or region → name(s)
+settingsRouter.get("/settings/countries/lookup", requireAuth, (_req, res) => {
+  res.json(COUNTRY_LOOKUP);
 });
 
 // ---------- Lead statuses (/settings/lead-status) = pipeline columns ----------

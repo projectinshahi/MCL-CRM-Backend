@@ -327,6 +327,9 @@ describe.skipIf(!hasDb)("courier rate management", () => {
     const staff = await signedIn(["calculator"]);
     const countries: string[] = (await staff.agent.get(`${API}/settings/countries`)).body;
     expect([countries.length, countries.includes("Brazil"), countries.includes("Kosovo")]).toEqual([COUNTRIES.length, true, true]);
+    // The country picker's lookup (2026-12-16): aliases, ISO codes and the sheets' regions, by name
+    const lookup = (await staff.agent.get(`${API}/settings/countries/lookup`)).body;
+    expect([lookup.ksa, lookup.are, lookup.gcc.length]).toEqual([["Saudi Arabia"], ["United Arab Emirates"], 7]);
     // An inactive card isn't priced; the calculator needs a rate type and no longer takes a courier, account or contents
     expect((await quote(agent, { destination: "Germany", weightKg: "1", cardId: off.id })).body.quotes).toEqual([]);
     expect((await agent.post(`${API}/calculator/quote`).send({ destination: "Germany", weightKg: "1" })).body.error.fields).toHaveProperty("rateType");
